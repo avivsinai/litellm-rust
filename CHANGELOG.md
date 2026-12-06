@@ -7,13 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.5] - 2026-12-06
 ### Added
 - GitHub Actions `Release request` workflow so a version can be cut from `workflow_dispatch` without running `scripts/release.sh` locally.
 
 ### Changed
 - The embedded model registry (`data/model_prices_and_context_window.json`) is refreshed from upstream LiteLLM: 7,341 models, with new and updated prices and context windows.
-
-## [0.5.4] - 2026-10-25
-### Fixed
-- The GitHub Release job now declares needs: [prepare, publish]; v0.5.3's release step still failed with 'requires a tag' because needs.prepare.outputs.tag was out of scope.
 
