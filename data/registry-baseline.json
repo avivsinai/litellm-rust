@@ -1,10 +1,10 @@
 {
-  "total": 7495,
+  "total": 7500,
   "core_providers": {
-    "openai": 233,
+    "openai": 234,
     "anthropic": 24,
     "gemini": 92,
     "xai": 63,
-    "zai": 17
+    "zai": 18
   }
 }
