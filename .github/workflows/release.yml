@@ -67,6 +67,35 @@ jobs:
             echo "::error::Tag ${{ needs.prepare.outputs.tag }} does not match Cargo.toml version $CRATE_VERSION"
             exit 1
           fi
+      - name: Extract and validate release notes before publishing
+        shell: bash
+        run: |
+          TAG="${{ needs.prepare.outputs.tag }}"
+          VERSION="${TAG#v}"
+          python3 - "$VERSION" <<'PY'
+          import pathlib
+          import re
+          import sys
+
+          version = sys.argv[1]
+          text = pathlib.Path("CHANGELOG.md").read_text()
+          pattern = re.compile(
+              rf"(?ms)^## \[{re.escape(version)}\] - \d{{4}}-\d{{2}}-\d{{2}}\n(.*?)(?=^## \[|\Z)"
+          )
+          match = pattern.search(text)
+          if not match or not match.group(1).strip():
+              raise SystemExit(f"missing or empty changelog section for {version}")
+          pathlib.Path("RELEASE_NOTES.md").write_text(
+              f"## [{version}]\n" + match.group(1).strip() + "\n"
+          )
+          PY
+          cat RELEASE_NOTES.md
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: release-notes
+          path: RELEASE_NOTES.md
+          retention-days: 1
+          if-no-files-found: error
 
   create-tag:
     name: Create release tag
@@ -118,7 +147,7 @@ jobs:
 
   github-release:
     name: GitHub Release
-    needs: [prepare, publish]
+    needs: [prepare, check-version, publish]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -128,7 +157,10 @@ jobs:
         with:
           ref: ${{ needs.prepare.outputs.release_sha }}
           fetch-depth: 0
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: release-notes
       - uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v2
         with:
           tag_name: ${{ needs.prepare.outputs.tag }}
-          generate_release_notes: true
+          body_path: RELEASE_NOTES.md
