@@ -1,5 +1,6 @@
 # litellm-rust
 
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/avivsinai/litellm-rust/badge)](https://scorecard.dev/viewer/?uri=github.com/avivsinai/litellm-rust)
 [![CI](https://github.com/avivsinai/litellm-rust/actions/workflows/ci.yml/badge.svg)](https://github.com/avivsinai/litellm-rust/actions/workflows/ci.yml)
 [![crates.io](https://img.shields.io/crates/v/litellm-rust.svg)](https://crates.io/crates/litellm-rust)
 [![docs.rs](https://docs.rs/litellm-rust/badge.svg)](https://docs.rs/litellm-rust)
