@@ -1,0 +1,32 @@
+[package]
+name = "litellm-rust-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+litellm-rust = { path = ".." }
+bytes = "1"
+futures-util = "0.3"
+futures-executor = "0.3"
+serde_json = "1"
+
+[[bin]]
+name = "gemini"
+path = "fuzz_targets/gemini.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "registry"
+path = "fuzz_targets/registry.rs"
+test = false
+doc = false
+bench = false
