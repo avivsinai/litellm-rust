@@ -30,3 +30,17 @@ path = "fuzz_targets/registry.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "sse_raw"
+path = "fuzz_targets/sse_raw.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "registry_raw"
+path = "fuzz_targets/registry_raw.rs"
+test = false
+doc = false
+bench = false
