@@ -59,11 +59,13 @@ impl Registry {
                 let input = obj
                     .get("input_cost_per_token")
                     .and_then(|v| v.as_f64())
-                    .map(|v| v * 1000.0);
+                    .map(|v| v * 1000.0)
+                    .filter(|v| v.is_finite());
                 let output = obj
                     .get("output_cost_per_token")
                     .and_then(|v| v.as_f64())
-                    .map(|v| v * 1000.0);
+                    .map(|v| v * 1000.0)
+                    .filter(|v| v.is_finite());
                 let cache_read = obj
                     .get("cache_read_input_token_cost")
                     .and_then(|v| v.as_f64())
@@ -71,11 +73,13 @@ impl Registry {
                         obj.get("input_cost_per_token_cache_hit")
                             .and_then(|v| v.as_f64())
                     })
-                    .map(|v| v * 1000.0);
+                    .map(|v| v * 1000.0)
+                    .filter(|v| v.is_finite());
                 let cache_creation = obj
                     .get("cache_creation_input_token_cost")
                     .and_then(|v| v.as_f64())
-                    .map(|v| v * 1000.0);
+                    .map(|v| v * 1000.0)
+                    .filter(|v| v.is_finite());
                 let max_input = obj
                     .get("max_input_tokens")
                     .or_else(|| obj.get("max_tokens"))
@@ -275,6 +279,24 @@ mod tests {
         assert_eq!(model.output_cost_per_1k, Some(0.002));
         assert_eq!(model.max_input_tokens, Some(4096));
         assert_eq!(model.max_output_tokens, Some(1024));
+    }
+
+    #[test]
+    fn discards_costs_that_overflow_per_thousand_conversion() {
+        let registry = Registry::from_json_str(
+            r#"{"m":{
+                "input_cost_per_token":1e306,
+                "output_cost_per_token":1e306,
+                "cache_read_input_token_cost":1e306,
+                "cache_creation_input_token_cost":1e306
+            }}"#,
+        )
+        .unwrap();
+        let model = registry.get("m").unwrap();
+        assert_eq!(model.input_cost_per_1k, None);
+        assert_eq!(model.output_cost_per_1k, None);
+        assert_eq!(model.cache_read_cost_per_1k, None);
+        assert_eq!(model.cache_creation_cost_per_1k, None);
     }
 
     #[test]
