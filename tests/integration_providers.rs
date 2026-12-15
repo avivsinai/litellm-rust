@@ -1968,6 +1968,59 @@ mod image_generation_tests {
 mod gemini_chat_tests {
     use super::*;
 
+    #[tokio::test]
+    async fn chat_completion_maps_generation_options_and_function_tools() {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/models/gemini-3-flash-preview:generateContent"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "candidates": [{"content": {"role": "model", "parts": [{"text": "ok"}]}}]
+            })))
+            .mount(&mock_server)
+            .await;
+        let cfg = ProviderConfig {
+            base_url: Some(mock_server.uri()),
+            api_key: Some("test-key".to_string()),
+            ..Default::default()
+        };
+        let mut req = simple_chat_request("gemini-3-flash-preview");
+        req.max_completion_tokens = Some(25);
+        req.top_p = Some(0.8);
+        req.stop = Some(json!(["STOP"]));
+        req.response_format = Some(json!({"type": "json_object"}));
+        req.tools = Some(json!([{
+            "type": "function",
+            "function": {
+                "name": "weather",
+                "description": "Get weather",
+                "parameters": {"type": "object"}
+            }
+        }]));
+
+        gemini::chat(&make_client(), &cfg, req).await.unwrap();
+
+        let requests = mock_server.received_requests().await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(
+            body,
+            json!({
+                "contents": [{"role": "user", "parts": [{"text": "Hello"}]}],
+                "generationConfig": {
+                    "maxOutputTokens": 25,
+                    "topP": 0.8f32,
+                    "stopSequences": ["STOP"],
+                    "responseMimeType": "application/json"
+                },
+                "tools": [{"functionDeclarations": [{
+                    "name": "weather",
+                    "description": "Get weather",
+                    "parameters": {"type": "object"}
+                }]}]
+            }),
+            "Gemini must receive generation options and function tool declarations"
+        );
+    }
+
     /// Gemini `functionCall` parts map to OpenAI-shape tool_calls so consumers
     /// can use a single dispatch path across providers. Gemini supplies no call
     /// ids, so they are synthesized as `call_<part_idx>` — note the text part at

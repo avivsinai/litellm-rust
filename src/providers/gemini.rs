@@ -137,10 +137,27 @@ async fn build_chat_body(client: &Client, req: ChatRequest, model: &str) -> Resu
     if !generation_config.is_empty() {
         body["generationConfig"] = Value::Object(generation_config);
     }
+    if let Some(tools) = gemini_tools(req.tools.as_ref())? {
+        body["tools"] = tools;
+    }
+    if let Some(tool_config) = gemini_tool_config(req.tool_choice.as_ref())? {
+        body["toolConfig"] = tool_config;
+    }
+    if req.parallel_tool_calls.is_some() {
+        return Err(LiteLLMError::Unsupported(
+            "gemini cannot express parallel_tool_calls".into(),
+        ));
+    }
     merge_extra_body(
         &mut body,
         req.extra_body.as_ref(),
-        &["contents", "system_instruction", "generationConfig"],
+        &[
+            "contents",
+            "system_instruction",
+            "generationConfig",
+            "tools",
+            "toolConfig",
+        ],
     )?;
     Ok(body)
 }
@@ -150,8 +167,67 @@ fn build_generation_config(req: &ChatRequest, model: &str) -> Result<Map<String,
     if let Some(temp) = req.temperature {
         generation_config.insert("temperature".to_string(), serde_json::json!(temp));
     }
-    if let Some(max_tokens) = req.max_tokens {
+    if let Some(max_tokens) = req.max_tokens.or(req.max_completion_tokens) {
         generation_config.insert("maxOutputTokens".to_string(), serde_json::json!(max_tokens));
+    }
+    if let Some(top_p) = req.top_p {
+        generation_config.insert("topP".to_string(), serde_json::json!(top_p));
+    }
+    if let Some(stop) = &req.stop {
+        let sequences = match stop {
+            Value::String(value) => vec![value.clone()],
+            Value::Array(values) => values
+                .iter()
+                .map(|value| {
+                    value.as_str().map(str::to_string).ok_or_else(|| {
+                        LiteLLMError::Config("gemini stop sequences must be strings".into())
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?,
+            _ => {
+                return Err(LiteLLMError::Config(
+                    "gemini stop must be a string or an array of strings".into(),
+                ))
+            }
+        };
+        generation_config.insert("stopSequences".to_string(), serde_json::json!(sequences));
+    }
+    if let Some(format) = &req.response_format {
+        match format.get("type").and_then(Value::as_str) {
+            Some("text") => {}
+            Some("json_object") => {
+                generation_config.insert(
+                    "responseMimeType".to_string(),
+                    Value::String("application/json".into()),
+                );
+            }
+            Some("json_schema") => {
+                let schema = format
+                    .get("json_schema")
+                    .and_then(|value| value.get("schema"))
+                    .cloned()
+                    .ok_or_else(|| {
+                        LiteLLMError::Config(
+                            "gemini response_format json_schema requires json_schema.schema".into(),
+                        )
+                    })?;
+                generation_config.insert(
+                    "responseMimeType".to_string(),
+                    Value::String("application/json".into()),
+                );
+                generation_config.insert("responseSchema".to_string(), schema);
+            }
+            Some(other) => {
+                return Err(LiteLLMError::Unsupported(format!(
+                    "unsupported gemini response_format type `{other}`"
+                )))
+            }
+            None => {
+                return Err(LiteLLMError::Config(
+                    "gemini response_format requires a type".into(),
+                ))
+            }
+        }
     }
     if let Some(thinking_config) =
         build_thinking_config(req.thinking.as_ref(), req.reasoning_effort.as_ref(), model)?
@@ -159,6 +235,87 @@ fn build_generation_config(req: &ChatRequest, model: &str) -> Result<Map<String,
         generation_config.insert("thinkingConfig".to_string(), thinking_config);
     }
     Ok(generation_config)
+}
+
+fn gemini_tools(tools: Option<&Value>) -> Result<Option<Value>> {
+    let Some(tools) = tools else {
+        return Ok(None);
+    };
+    let tools = tools
+        .as_array()
+        .ok_or_else(|| LiteLLMError::Config("gemini tools must be an array".into()))?;
+    let mut declarations = Vec::with_capacity(tools.len());
+    for tool in tools {
+        if tool.get("type").and_then(Value::as_str) != Some("function") {
+            return Err(LiteLLMError::Unsupported(
+                "gemini supports only OpenAI function tools".into(),
+            ));
+        }
+        let function = tool
+            .get("function")
+            .and_then(Value::as_object)
+            .ok_or_else(|| LiteLLMError::Config("gemini function tool requires function".into()))?;
+        if function.get("strict").and_then(Value::as_bool) == Some(true) {
+            return Err(LiteLLMError::Unsupported(
+                "gemini cannot express strict function tools".into(),
+            ));
+        }
+        let mut declaration = Map::new();
+        for key in ["name", "description", "parameters"] {
+            if let Some(value) = function.get(key) {
+                declaration.insert(key.to_string(), value.clone());
+            }
+        }
+        if !declaration.contains_key("name") {
+            return Err(LiteLLMError::Config(
+                "gemini function tool requires function.name".into(),
+            ));
+        }
+        declarations.push(Value::Object(declaration));
+    }
+    Ok(Some(
+        serde_json::json!([{"functionDeclarations": declarations}]),
+    ))
+}
+
+fn gemini_tool_config(choice: Option<&Value>) -> Result<Option<Value>> {
+    let Some(choice) = choice else {
+        return Ok(None);
+    };
+    let (mode, allowed_names) = match choice {
+        Value::String(mode) => match mode.as_str() {
+            "auto" => ("AUTO", None),
+            "none" => ("NONE", None),
+            "required" | "any" => ("ANY", None),
+            _ => {
+                return Err(LiteLLMError::Unsupported(format!(
+                    "unsupported gemini tool_choice `{mode}`"
+                )))
+            }
+        },
+        Value::Object(choice) if choice.get("type").and_then(Value::as_str) == Some("function") => {
+            let name = choice
+                .get("function")
+                .and_then(|function| function.get("name"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    LiteLLMError::Config("gemini function tool_choice requires a name".into())
+                })?;
+            ("ANY", Some(vec![name]))
+        }
+        _ => {
+            return Err(LiteLLMError::Unsupported(
+                "gemini tool_choice must be auto, none, required, or a function choice".into(),
+            ))
+        }
+    };
+    let mut function_calling_config = serde_json::json!({"mode": mode});
+    if let Some(names) = allowed_names {
+        function_calling_config["allowedFunctionNames"] = serde_json::json!(names);
+    }
+    Ok(Some(
+        serde_json::json!({"functionCallingConfig": function_calling_config}),
+    ))
 }
 
 /// Map `thinking` / `reasoning_effort` onto Gemini's
