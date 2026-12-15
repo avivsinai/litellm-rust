@@ -903,6 +903,8 @@ async fn fetch_video_content(
         .send()
         .await
         .map_err(LiteLLMError::from)?
+        .error_for_status()
+        .map_err(LiteLLMError::from)?
         .bytes()
         .await
         .map_err(LiteLLMError::from)?;
