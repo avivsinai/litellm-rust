@@ -2597,6 +2597,51 @@ mod video_generation_tests {
             .starts_with("data:video/mp4;base64,"));
     }
 
+    /// An HTTP error body is not video content.
+    #[tokio::test]
+    async fn video_generation_rejects_content_download_http_error() {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/videos"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "vid_123"})))
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/videos/vid_123"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "status": "completed"
+            })))
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/videos/vid_123/content"))
+            .respond_with(ResponseTemplate::new(404).set_body_string("expired"))
+            .mount(&mock_server)
+            .await;
+        let cfg = ProviderConfig {
+            base_url: Some(mock_server.uri()),
+            api_key: Some("test-key".to_string()),
+            ..Default::default()
+        };
+        let req = VideoRequest {
+            model: "sora".to_string(),
+            prompt: "A cat".to_string(),
+            seconds: None,
+            size: None,
+        };
+        let options = VideoGenerationOptions {
+            max_poll_attempts: 1,
+            poll_interval_secs: 0,
+        };
+
+        let result =
+            openai_compat::video_generation_with_options(&make_client(), &cfg, req, options).await;
+        assert!(
+            result.is_err(),
+            "an HTTP 404 body must not become a successful MP4: {result:?}"
+        );
+    }
+
     /// Verifies video generation fails after max poll attempts.
     #[tokio::test]
     async fn video_generation_times_out_after_max_attempts() {
