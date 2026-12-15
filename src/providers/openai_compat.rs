@@ -51,6 +51,12 @@ struct OpenAIUsage {
     total_tokens: Option<u64>,
     cost: Option<Value>,
     completion_tokens_details: Option<CompletionTokensDetails>,
+    prompt_tokens_details: Option<PromptTokensDetails>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PromptTokensDetails {
+    cached_tokens: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -443,6 +449,9 @@ pub async fn responses_chat(
             completion_tokens: usage.get("output_tokens").and_then(Value::as_u64),
             thoughts_tokens: usage
                 .pointer("/output_tokens_details/reasoning_tokens")
+                .and_then(Value::as_u64),
+            cache_read_input_tokens: usage
+                .pointer("/input_tokens_details/cached_tokens")
                 .and_then(Value::as_u64),
             total_tokens: usage.get("total_tokens").and_then(Value::as_u64),
             cost_usd: usage.get("cost").and_then(Value::as_f64),
@@ -903,6 +912,8 @@ async fn fetch_video_content(
         .send()
         .await
         .map_err(LiteLLMError::from)?
+        .error_for_status()
+        .map_err(LiteLLMError::from)?
         .bytes()
         .await
         .map_err(LiteLLMError::from)?;
@@ -919,6 +930,7 @@ fn map_usage(usage: Option<OpenAIUsage>) -> Usage {
         prompt_tokens: u.prompt_tokens,
         completion_tokens: u.completion_tokens,
         thoughts_tokens: u.completion_tokens_details.and_then(|d| d.reasoning_tokens),
+        cache_read_input_tokens: u.prompt_tokens_details.and_then(|d| d.cached_tokens),
         total_tokens: u.total_tokens,
         cost_usd: parse_cost(u.cost.as_ref()),
         ..Default::default()
