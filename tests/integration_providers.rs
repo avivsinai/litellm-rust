@@ -1097,6 +1097,78 @@ mod openai_compat_tests {
 mod anthropic_tests {
     use super::*;
 
+    #[tokio::test]
+    async fn chat_completion_maps_openai_tool_calls_results_and_tools() {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"content": []})))
+            .mount(&mock_server)
+            .await;
+        let cfg = ProviderConfig {
+            base_url: Some(mock_server.uri()),
+            api_key: Some("test-key".to_string()),
+            ..Default::default()
+        };
+        let mut req = simple_chat_request("claude-sonnet-5");
+        req.messages.push(ChatMessage {
+            role: "assistant".into(),
+            content: ChatMessageContent::Text(String::new()),
+            tool_calls: Some(json!([{
+                "id": "call_1", "type": "function",
+                "function": {"name": "weather", "arguments": "{\"city\":\"Paris\"}"}
+            }])),
+            tool_call_id: None,
+            ..simple_chat_request("claude-sonnet-5").messages.remove(0)
+        });
+        req.messages.push(ChatMessage {
+            role: "tool".into(),
+            tool_call_id: Some("call_1".into()),
+            content: ChatMessageContent::Text("sunny".into()),
+            tool_calls: None,
+            ..simple_chat_request("claude-sonnet-5").messages.remove(0)
+        });
+        req.tools = Some(json!([{
+            "type": "function",
+            "function": {
+                "name": "weather", "description": "Get weather",
+                "parameters": {"type": "object"}
+            }
+        }]));
+        req.tool_choice = Some(json!("required"));
+
+        anthropic::chat(&make_client(), &cfg, req).await.unwrap();
+
+        let requests = mock_server.received_requests().await.unwrap();
+        let body: Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(
+            body["messages"][1]["content"],
+            json!([{
+                "type": "tool_use", "id": "call_1", "name": "weather",
+                "input": {"city": "Paris"}
+            }])
+        );
+        assert_eq!(
+            body["messages"][2],
+            json!({
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": "call_1", "content": "sunny"}]
+            })
+        );
+        assert_eq!(
+            body["tools"],
+            json!([{
+                "name": "weather", "description": "Get weather",
+                "input_schema": {"type": "object"}
+            }])
+        );
+        assert_eq!(
+            body["tool_choice"],
+            json!({"type": "any"}),
+            "Anthropic must receive native tools and tool-call history"
+        );
+    }
+
     /// Verifies successful chat completion extracts text from content blocks.
     #[tokio::test]
     async fn chat_completion_extracts_text_from_content_blocks() {

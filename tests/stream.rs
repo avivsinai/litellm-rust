@@ -1,5 +1,5 @@
 use bytes::Bytes;
-use futures_util::StreamExt;
+use futures_util::{StreamExt, TryStreamExt};
 use litellm_rust::stream::{parse_anthropic_sse_stream, parse_sse_stream};
 
 #[tokio::test]
@@ -107,6 +107,36 @@ async fn parse_anthropic_sse_basic() {
     let chunk = parsed.next().await.unwrap().unwrap();
     assert_eq!(chunk.content, "hello");
     assert!(chunk.reasoning.is_none());
+}
+
+#[tokio::test]
+async fn parse_anthropic_sse_exposes_tool_use_deltas_and_usage() {
+    let payload = concat!(
+        "event: content_block_start\n",
+        "data: {\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"call_1\",\"name\":\"weather\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"city\\\":\\\"Paris\\\"}\"}}\n\n",
+        "event: message_delta\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":12}}\n\n",
+        "event: message_stop\n",
+        "data: {\"type\":\"message_stop\"}\n\n"
+    );
+    let stream = futures_util::stream::iter(vec![Ok(Bytes::from(payload))]);
+    let parsed = parse_anthropic_sse_stream(stream);
+    let chunks: Vec<_> = parsed.try_collect().await.unwrap();
+    assert_eq!(
+        chunks[0].raw.as_ref().unwrap()["content_block"]["type"],
+        "tool_use"
+    );
+    assert_eq!(
+        chunks[1].raw.as_ref().unwrap()["delta"]["type"],
+        "input_json_delta"
+    );
+    assert_eq!(
+        chunks[2].usage.as_ref().unwrap().completion_tokens,
+        Some(12),
+        "Anthropic stream must expose tool calls and final usage"
+    );
 }
 
 #[tokio::test]

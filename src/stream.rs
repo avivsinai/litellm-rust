@@ -277,8 +277,37 @@ where
             }
             let value: Value = serde_json::from_str(data)
                 .map_err(|e| LiteLLMError::Parse(e.to_string()))?;
-            let usage = parse_usage(&value);
-            if event.event.as_deref() == Some("content_block_delta") {
+            let mut usage = parse_usage(&value);
+            if usage.is_none() {
+                usage = value.pointer("/message/usage").and_then(parse_usage);
+            }
+            let kind = value.get("type").and_then(Value::as_str).or(event.event.as_deref());
+            match kind {
+                Some("content_block_start") if value.pointer("/content_block/type").and_then(Value::as_str) == Some("tool_use") => {
+                    yield ChatStreamChunk {
+                        content: String::new(),
+                        reasoning: None,
+                        raw: Some(value),
+                        usage,
+                    };
+                }
+                Some("content_block_delta") if value.pointer("/delta/type").and_then(Value::as_str) == Some("input_json_delta") => {
+                    yield ChatStreamChunk {
+                        content: String::new(),
+                        reasoning: None,
+                        raw: Some(value),
+                        usage,
+                    };
+                }
+                Some("message_start" | "message_delta") if usage.is_some() => {
+                    yield ChatStreamChunk {
+                        content: String::new(),
+                        reasoning: None,
+                        raw: Some(value),
+                        usage,
+                    };
+                }
+                Some("content_block_delta") => {
                 let text = value
                     .pointer("/delta/text")
                     .and_then(|v| v.as_str())
@@ -297,6 +326,8 @@ where
                         usage,
                     };
                 }
+                }
+                _ => {}
             }
         }
     };
@@ -347,9 +378,20 @@ where
 
 fn parse_usage(value: &Value) -> Option<Usage> {
     let usage = value.get("usage")?.as_object()?;
-    let prompt_tokens = usage.get("prompt_tokens").and_then(|v| v.as_u64());
-    let completion_tokens = usage.get("completion_tokens").and_then(|v| v.as_u64());
-    let total_tokens = usage.get("total_tokens").and_then(|v| v.as_u64());
+    let prompt_tokens = usage
+        .get("prompt_tokens")
+        .or_else(|| usage.get("input_tokens"))
+        .and_then(Value::as_u64);
+    let completion_tokens = usage
+        .get("completion_tokens")
+        .or_else(|| usage.get("output_tokens"))
+        .and_then(Value::as_u64);
+    let total_tokens = usage
+        .get("total_tokens")
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            Some(prompt_tokens.unwrap_or_default() + completion_tokens.unwrap_or_default())
+        });
     let cost_usd = usage
         .get("cost")
         .and_then(|v| v.as_f64())

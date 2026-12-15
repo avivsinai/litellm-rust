@@ -185,11 +185,16 @@ fn build_anthropic_body(
         body["thinking"] = thinking.clone();
     }
 
-    if let Some(tools_value) = req.tools.clone() {
-        body["tools"] = tools_value;
+    if let Some(tools_value) = req.tools.as_ref() {
+        body["tools"] = anthropic_tools(tools_value)?;
     }
-    if let Some(tool_choice_value) = req.tool_choice.clone() {
-        body["tool_choice"] = tool_choice_value;
+    if let Some(tool_choice_value) = req.tool_choice.as_ref() {
+        body["tool_choice"] = anthropic_tool_choice(tool_choice_value)?;
+    }
+    if req.parallel_tool_calls.is_some() {
+        return Err(LiteLLMError::Unsupported(
+            "anthropic cannot express parallel_tool_calls".into(),
+        ));
     }
 
     if let Some(ref metadata) = req.metadata {
@@ -389,6 +394,17 @@ struct AnthropicMessage {
 #[derive(Debug, serde::Serialize)]
 #[serde(tag = "type")]
 enum AnthropicContentBlock {
+    #[serde(rename = "tool_use")]
+    ToolUse {
+        id: String,
+        name: String,
+        input: Value,
+    },
+    #[serde(rename = "tool_result")]
+    ToolResult {
+        tool_use_id: String,
+        content: String,
+    },
     #[serde(rename = "text")]
     Text {
         text: String,
@@ -435,7 +451,8 @@ async fn anthropic_message_from_chat(
     message: ChatMessage,
 ) -> Result<AnthropicMessage> {
     let role = match message.role.as_str() {
-        "user" | "assistant" => message.role,
+        "user" | "assistant" => message.role.clone(),
+        "tool" => "user".to_string(),
         other => {
             return Err(LiteLLMError::Config(format!(
                 "unsupported anthropic role: {}",
@@ -443,8 +460,143 @@ async fn anthropic_message_from_chat(
             )))
         }
     };
-    let content = anthropic_blocks_from_content(client, &message.content).await?;
+    let mut content = Vec::new();
+    if role == "assistant" {
+        anthropic_tool_use_blocks(message.tool_calls.as_ref(), &mut content)?;
+    }
+    if message.role == "tool" {
+        let id = message.tool_call_id.ok_or_else(|| {
+            LiteLLMError::Config("anthropic tool message requires tool_call_id".into())
+        })?;
+        content.push(AnthropicContentBlock::ToolResult {
+            tool_use_id: id,
+            content: match &message.content {
+                ChatMessageContent::Text(text) => text.clone(),
+                ChatMessageContent::Parts(parts) => {
+                    serde_json::to_string(parts).map_err(|error| {
+                        LiteLLMError::Config(format!("cannot serialize tool result: {error}"))
+                    })?
+                }
+            },
+        });
+    }
+    if message.role != "tool" {
+        let has_tool_content = !content.is_empty();
+        if !matches!(message.content, ChatMessageContent::Text(ref text) if text.is_empty() && has_tool_content)
+        {
+            content.extend(anthropic_blocks_from_content(client, &message.content).await?);
+        }
+    }
     Ok(AnthropicMessage { role, content })
+}
+
+fn anthropic_tool_use_blocks(
+    calls: Option<&Value>,
+    content: &mut Vec<AnthropicContentBlock>,
+) -> Result<()> {
+    let Some(calls) = calls else {
+        return Ok(());
+    };
+    for call in calls.as_array().ok_or_else(|| {
+        LiteLLMError::Config("anthropic assistant tool_calls must be an array".into())
+    })? {
+        if call.get("type").and_then(Value::as_str) != Some("function") {
+            return Err(LiteLLMError::Unsupported(
+                "anthropic supports only function tool_calls".into(),
+            ));
+        }
+        let string = |key: &str| {
+            call.get(key)
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .ok_or_else(|| LiteLLMError::Config(format!("tool_call requires {key}")))
+        };
+        let function = call
+            .get("function")
+            .and_then(Value::as_object)
+            .ok_or_else(|| LiteLLMError::Config("tool_call requires function".into()))?;
+        let name = function
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| LiteLLMError::Config("tool_call requires function.name".into()))?;
+        let arguments = function
+            .get("arguments")
+            .and_then(Value::as_str)
+            .unwrap_or("{}");
+        content.push(AnthropicContentBlock::ToolUse {
+            id: string("id")?,
+            name: name.to_string(),
+            input: serde_json::from_str(arguments).map_err(|error| {
+                LiteLLMError::Config(format!("tool_call arguments must be JSON: {error}"))
+            })?,
+        });
+    }
+    Ok(())
+}
+
+fn anthropic_tools(tools: &Value) -> Result<Value> {
+    let tools = tools
+        .as_array()
+        .ok_or_else(|| LiteLLMError::Config("anthropic tools must be an array".into()))?;
+    tools
+        .iter()
+        .map(|tool| {
+            if tool.get("type").and_then(Value::as_str) != Some("function") {
+                return Err(LiteLLMError::Unsupported(
+                    "anthropic supports only OpenAI function tools".into(),
+                ));
+            }
+            let function = tool
+                .get("function")
+                .and_then(Value::as_object)
+                .ok_or_else(|| LiteLLMError::Config("anthropic tool requires function".into()))?;
+            let mut native = serde_json::Map::new();
+            if let Some(name) = function.get("name") {
+                native.insert("name".into(), name.clone());
+            } else {
+                return Err(LiteLLMError::Config(
+                    "anthropic tool requires function.name".into(),
+                ));
+            }
+            if let Some(description) = function.get("description") {
+                native.insert("description".into(), description.clone());
+            }
+            native.insert(
+                "input_schema".into(),
+                function
+                    .get("parameters")
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!({"type": "object"})),
+            );
+            Ok(Value::Object(native))
+        })
+        .collect::<Result<Vec<_>>>()
+        .map(Value::Array)
+}
+
+fn anthropic_tool_choice(choice: &Value) -> Result<Value> {
+    match choice {
+        Value::String(mode) => match mode.as_str() {
+            "auto" | "none" => Ok(serde_json::json!({"type": mode})),
+            "required" | "any" => Ok(serde_json::json!({"type": "any"})),
+            _ => Err(LiteLLMError::Unsupported(format!(
+                "unsupported anthropic tool_choice `{mode}`"
+            ))),
+        },
+        Value::Object(choice) if choice.get("type").and_then(Value::as_str) == Some("function") => {
+            let name = choice
+                .get("function")
+                .and_then(|function| function.get("name"))
+                .cloned()
+                .ok_or_else(|| {
+                    LiteLLMError::Config("anthropic tool_choice requires function.name".into())
+                })?;
+            Ok(serde_json::json!({"type": "tool", "name": name}))
+        }
+        _ => Err(LiteLLMError::Unsupported(
+            "anthropic tool_choice must be auto, none, required, or a function choice".into(),
+        )),
+    }
 }
 
 async fn anthropic_blocks_from_content(
