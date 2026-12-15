@@ -70,18 +70,21 @@ pub async fn send_json<T: serde::de::DeserializeOwned>(
 
 /// Send a JSON request with custom retry configuration.
 ///
-/// Note: Due to reqwest::RequestBuilder not implementing Clone, the retry config
-/// is currently unused for direct builder calls. Use `with_retry` for retryable requests.
-#[allow(unused_variables)]
+/// Requests with streaming bodies cannot be replayed and are sent only once.
 pub async fn send_json_with_retry<T: serde::de::DeserializeOwned>(
     req: reqwest::RequestBuilder,
     retry_config: &RetryConfig,
 ) -> Result<(T, HeaderMap)> {
-    // We need to clone the request for retries, but RequestBuilder doesn't implement Clone.
-    // Instead, we'll try to build the request and handle retries at a higher level.
-    // For now, we execute once - the retry logic should be applied at the call site
-    // where the builder can be recreated.
-    send_json_once(req).await
+    let Some(replayable) = req.try_clone() else {
+        return send_json_once(req).await;
+    };
+
+    with_retry(retry_config, || async {
+        replayable
+            .try_clone()
+            .ok_or_else(|| LiteLLMError::Config("request body is not replayable".into()))
+    })
+    .await
 }
 
 /// Execute a request once without retries.
