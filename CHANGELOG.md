@@ -7,7 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Fixed
-- Preserve generation options and function tool declarations in Gemini chat requests.
+- Preserve generation options and function tool declarations in Gemini chat requests:
+  accept `parallel_tool_calls: true` (reject only `false`), and map OpenAI JSON Schemas to
+  Gemini's `responseJsonSchema` / `parametersJsonSchema` fields, which accept the full JSON
+  Schema shapes the OpenAPI-subset `parameters` field rejects
+  (https://ai.google.dev/api/generate-content).
 
 ## [0.5.8] - 2026-12-14
 ### Fixed

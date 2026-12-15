@@ -143,9 +143,13 @@ async fn build_chat_body(client: &Client, req: ChatRequest, model: &str) -> Resu
     if let Some(tool_config) = gemini_tool_config(req.tool_choice.as_ref())? {
         body["toolConfig"] = tool_config;
     }
-    if req.parallel_tool_calls.is_some() {
+    // Gemini issues parallel function calls natively and exposes no knob to
+    // disable them, so only an explicit `false` (an OpenAI caller opting out of
+    // parallelism) is rejected. `Some(true)` passes through — OpenAI-style
+    // clients send it by default.
+    if req.parallel_tool_calls == Some(false) {
         return Err(LiteLLMError::Unsupported(
-            "gemini cannot express parallel_tool_calls".into(),
+            "gemini cannot express parallel_tool_calls=false".into(),
         ));
     }
     merge_extra_body(
@@ -215,7 +219,12 @@ fn build_generation_config(req: &ChatRequest, model: &str) -> Result<Map<String,
                     "responseMimeType".to_string(),
                     Value::String("application/json".into()),
                 );
-                generation_config.insert("responseSchema".to_string(), schema);
+                // `responseSchema` is the OpenAPI-subset field; Gemini's
+                // `responseJsonSchema` is the full JSON Schema field, which
+                // accepts the shapes (additionalProperties, $ref) that
+                // OpenAI callers send and the OpenAPI subset rejects with 400.
+                // https://ai.google.dev/api/generate-content#GenerationConfig
+                generation_config.insert("responseJsonSchema".to_string(), schema);
             }
             Some(other) => {
                 return Err(LiteLLMError::Unsupported(format!(
@@ -255,16 +264,21 @@ fn gemini_tools(tools: Option<&Value>) -> Result<Option<Value>> {
             .get("function")
             .and_then(Value::as_object)
             .ok_or_else(|| LiteLLMError::Config("gemini function tool requires function".into()))?;
-        if function.get("strict").and_then(Value::as_bool) == Some(true) {
-            return Err(LiteLLMError::Unsupported(
-                "gemini cannot express strict function tools".into(),
-            ));
-        }
         let mut declaration = Map::new();
-        for key in ["name", "description", "parameters"] {
+        for key in ["name", "description"] {
             if let Some(value) = function.get(key) {
                 declaration.insert(key.to_string(), value.clone());
             }
+        }
+        if let Some(parameters) = function.get("parameters") {
+            // `parameters` is the OpenAPI-subset field; `parametersJsonSchema` is
+            // Gemini's full JSON Schema field, which accepts the shapes
+            // (additionalProperties, $ref, strict-mode shapes) that the
+            // OpenAPI subset rejects with 400. The OpenAI
+            // `strict` flag itself is dropped — its schema-level requirements
+            // carry over as-is.
+            // https://ai.google.dev/api/generate-content#FunctionDeclaration
+            declaration.insert("parametersJsonSchema".to_string(), parameters.clone());
         }
         if !declaration.contains_key("name") {
             return Err(LiteLLMError::Config(

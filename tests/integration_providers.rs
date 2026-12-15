@@ -1987,13 +1987,35 @@ mod gemini_chat_tests {
         req.max_completion_tokens = Some(25);
         req.top_p = Some(0.8);
         req.stop = Some(json!(["STOP"]));
-        req.response_format = Some(json!({"type": "json_object"}));
+        // Full JSON Schema shape (additionalProperties) that Gemini's
+        // OpenAPI-subset `responseSchema` field would reject with 400.
+        req.response_format = Some(json!({
+            "type": "json_schema",
+            "json_schema": {
+                "name": "answer",
+                "strict": true,
+                "schema": {
+                    "type": "object",
+                    "properties": {"answer": {"type": "string"}},
+                    "required": ["answer"],
+                    "additionalProperties": false
+                }
+            }
+        }));
+        // Some(true) must pass through — OpenAI-style callers send it by default.
+        req.parallel_tool_calls = Some(true);
         req.tools = Some(json!([{
             "type": "function",
             "function": {
                 "name": "weather",
                 "description": "Get weather",
-                "parameters": {"type": "object"}
+                "parameters": {
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}},
+                    "required": ["city"],
+                    "additionalProperties": false
+                },
+                "strict": true
             }
         }]));
 
@@ -2009,15 +2031,27 @@ mod gemini_chat_tests {
                     "maxOutputTokens": 25,
                     "topP": 0.8f32,
                     "stopSequences": ["STOP"],
-                    "responseMimeType": "application/json"
+                    "responseMimeType": "application/json",
+                    "responseJsonSchema": {
+                        "type": "object",
+                        "properties": {"answer": {"type": "string"}},
+                        "required": ["answer"],
+                        "additionalProperties": false
+                    }
                 },
                 "tools": [{"functionDeclarations": [{
                     "name": "weather",
                     "description": "Get weather",
-                    "parameters": {"type": "object"}
+                    "parametersJsonSchema": {
+                        "type": "object",
+                        "properties": {"city": {"type": "string"}},
+                        "required": ["city"],
+                        "additionalProperties": false
+                    }
                 }]}]
             }),
-            "Gemini must receive generation options and function tool declarations"
+            "Gemini must receive generation options, responseJsonSchema, and \
+             parametersJsonSchema function declarations (strict flag dropped)"
         );
     }
 
