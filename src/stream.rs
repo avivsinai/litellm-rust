@@ -386,12 +386,18 @@ fn parse_usage(value: &Value) -> Option<Usage> {
         .get("completion_tokens")
         .or_else(|| usage.get("output_tokens"))
         .and_then(Value::as_u64);
-    let total_tokens = usage
-        .get("total_tokens")
-        .and_then(Value::as_u64)
-        .or_else(|| {
-            Some(prompt_tokens.unwrap_or_default() + completion_tokens.unwrap_or_default())
-        });
+    // `total_tokens` is only meaningful when at least one of the input/output
+    // counts is present; otherwise report None rather than a fabricated 0.
+    let total_tokens = if prompt_tokens.is_none() && completion_tokens.is_none() {
+        None
+    } else {
+        usage
+            .get("total_tokens")
+            .and_then(Value::as_u64)
+            .or_else(|| {
+                Some(prompt_tokens.unwrap_or_default() + completion_tokens.unwrap_or_default())
+            })
+    };
     let cost_usd = usage
         .get("cost")
         .and_then(|v| v.as_f64())

@@ -1128,14 +1128,22 @@ mod anthropic_tests {
             tool_calls: None,
             ..simple_chat_request("claude-sonnet-5").messages.remove(0)
         });
-        req.tools = Some(json!([{
-            "type": "function",
-            "function": {
-                "name": "weather", "description": "Get weather",
-                "parameters": {"type": "object"}
+        req.tools = Some(json!([
+            {
+                "type": "function",
+                "function": {
+                    "name": "weather", "description": "Get weather",
+                    "parameters": {"type": "object"}
+                }
+            },
+            {
+                "name": "web_search",
+                "type": "web_search_20250305",
+                "max_uses": 3
             }
-        }]));
+        ]));
         req.tool_choice = Some(json!("required"));
+        req.parallel_tool_calls = Some(false);
 
         anthropic::chat(&make_client(), &cfg, req).await.unwrap();
 
@@ -1157,15 +1165,23 @@ mod anthropic_tests {
         );
         assert_eq!(
             body["tools"],
-            json!([{
-                "name": "weather", "description": "Get weather",
-                "input_schema": {"type": "object"}
-            }])
+            json!([
+                {
+                    "name": "weather", "description": "Get weather",
+                    "input_schema": {"type": "object"}
+                },
+                {
+                    "name": "web_search",
+                    "type": "web_search_20250305",
+                    "max_uses": 3
+                }
+            ]),
+            "OpenAI function tools translate; native/server tools pass through unchanged"
         );
         assert_eq!(
             body["tool_choice"],
-            json!({"type": "any"}),
-            "Anthropic must receive native tools and tool-call history"
+            json!({"type": "any", "disable_parallel_tool_use": true}),
+            "Anthropic must receive native tools and tool-call history; parallel_tool_calls=false maps to disable_parallel_tool_use"
         );
     }
 

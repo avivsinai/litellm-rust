@@ -191,10 +191,16 @@ fn build_anthropic_body(
     if let Some(tool_choice_value) = req.tool_choice.as_ref() {
         body["tool_choice"] = anthropic_tool_choice(tool_choice_value)?;
     }
-    if req.parallel_tool_calls.is_some() {
-        return Err(LiteLLMError::Unsupported(
-            "anthropic cannot express parallel_tool_calls".into(),
-        ));
+    // Anthropic disables parallel tool use via a flag on `tool_choice`.
+    // `false` sets the flag (with the default `{type: "auto"}` choice when no
+    // choice was given); `true` needs no change.
+    if req.parallel_tool_calls == Some(false) {
+        let choice = body
+            .as_object_mut()
+            .unwrap()
+            .entry("tool_choice")
+            .or_insert_with(|| serde_json::json!({"type": "auto"}));
+        choice["disable_parallel_tool_use"] = serde_json::json!(true);
     }
 
     if let Some(ref metadata) = req.metadata {
@@ -541,10 +547,12 @@ fn anthropic_tools(tools: &Value) -> Result<Value> {
     tools
         .iter()
         .map(|tool| {
+            // OpenAI function-tool shape: translate to Anthropic's native
+            // `{name, description, input_schema}`. Any other tool (already
+            // native shapes like `{name, input_schema}`, or server tools such
+            // as `web_search_*`) passes through unchanged.
             if tool.get("type").and_then(Value::as_str) != Some("function") {
-                return Err(LiteLLMError::Unsupported(
-                    "anthropic supports only OpenAI function tools".into(),
-                ));
+                return Ok(tool.clone());
             }
             let function = tool
                 .get("function")
@@ -576,6 +584,7 @@ fn anthropic_tools(tools: &Value) -> Result<Value> {
 
 fn anthropic_tool_choice(choice: &Value) -> Result<Value> {
     match choice {
+        // OpenAI string choices map to Anthropic types.
         Value::String(mode) => match mode.as_str() {
             "auto" | "none" => Ok(serde_json::json!({"type": mode})),
             "required" | "any" => Ok(serde_json::json!({"type": "any"})),
@@ -583,6 +592,7 @@ fn anthropic_tool_choice(choice: &Value) -> Result<Value> {
                 "unsupported anthropic tool_choice `{mode}`"
             ))),
         },
+        // OpenAI {type: "function"} choice maps to {type: "tool", name}.
         Value::Object(choice) if choice.get("type").and_then(Value::as_str) == Some("function") => {
             let name = choice
                 .get("function")
@@ -593,9 +603,9 @@ fn anthropic_tool_choice(choice: &Value) -> Result<Value> {
                 })?;
             Ok(serde_json::json!({"type": "tool", "name": name}))
         }
-        _ => Err(LiteLLMError::Unsupported(
-            "anthropic tool_choice must be auto, none, required, or a function choice".into(),
-        )),
+        // Native Anthropic choices ({type: "auto"|"any"|"tool", ...}) pass
+        // through unchanged.
+        _ => Ok(choice.clone()),
     }
 }
 
