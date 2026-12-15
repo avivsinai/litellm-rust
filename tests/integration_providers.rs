@@ -92,6 +92,62 @@ mod openai_compat_tests {
         assert_eq!(resp.response_id, Some("chatcmpl-123".to_string()));
     }
 
+    /// Cached prompt tokens must remain available for cache-aware accounting.
+    #[tokio::test]
+    async fn openai_transports_preserve_cached_prompt_token_usage() {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "chatcmpl-cache",
+                "choices": [{"message": {"content": "ok"}}],
+                "usage": {
+                    "prompt_tokens": 100, "completion_tokens": 5, "total_tokens": 105,
+                    "prompt_tokens_details": {"cached_tokens": 80}
+                }
+            })))
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/responses"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "resp-cache",
+                "output": [{"type": "message", "content": [{"type": "output_text", "text": "ok"}]}],
+                "usage": {
+                    "input_tokens": 100, "output_tokens": 5, "total_tokens": 105,
+                    "input_tokens_details": {"cached_tokens": 80}
+                }
+            })))
+            .mount(&mock_server)
+            .await;
+        let cfg = ProviderConfig {
+            base_url: Some(mock_server.uri()),
+            api_key: Some("test-key".to_string()),
+            ..Default::default()
+        };
+
+        let chat = openai_compat::chat(&make_client(), &cfg, simple_chat_request("gpt-4"))
+            .await
+            .unwrap();
+        assert_eq!(
+            chat.usage.cache_read_input_tokens,
+            Some(80),
+            "Chat Completions cached prompt tokens must be preserved"
+        );
+        let responses = openai_compat::responses_chat(
+            &make_client(),
+            &cfg,
+            simple_chat_request("gpt-4-responses"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            responses.usage.cache_read_input_tokens,
+            Some(80),
+            "Responses cached input tokens must be preserved"
+        );
+    }
+
     /// Verifies that `tool_calls` on the assistant message is surfaced verbatim
     /// on `ChatResponse` so agent loops can dispatch them.
     #[tokio::test]
