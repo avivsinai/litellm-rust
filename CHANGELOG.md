@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 ### Fixed
 - Reject HTTP error responses when downloading generated video content.
+- Surface Gemini chat prompt blocks (`promptFeedback.blockReason`) and blocking
+  finish reasons with no text as `Refusal` errors instead of empty content.
 
 ## [0.5.8] - 2026-12-14
 ### Fixed
