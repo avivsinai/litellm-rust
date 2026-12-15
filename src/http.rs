@@ -161,7 +161,13 @@ where
                 )));
             }
             Err(e) => {
-                // Network errors are retryable
+                // Client timeouts are not retryable: the provider may have already
+                // run the request, so re-sending could duplicate work and cost.
+                if e.is_timeout() {
+                    return Err(LiteLLMError::from(e));
+                }
+
+                // Other network errors are retryable
                 if attempt < retry_config.max_retries {
                     let backoff = retry_config.backoff_duration(attempt);
                     sleep(backoff).await;
@@ -199,6 +205,54 @@ mod tests {
     use serde::Deserialize;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn with_retry_does_not_retry_client_timeout() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"value": "ok"}))
+                    .set_delay(Duration::from_millis(200)),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_millis(50))
+            .build()
+            .unwrap();
+        let config = RetryConfig {
+            max_retries: 3,
+            ..RetryConfig::default()
+        };
+
+        let err = with_retry::<TestPayload, _, _>(&config, || {
+            let url = format!("{}/", server.uri());
+            let client = client.clone();
+            async move { Ok(client.get(url)) }
+        })
+        .await
+        .unwrap_err();
+
+        match err {
+            LiteLLMError::Http { source, .. } => {
+                let reqwest_err = source
+                    .as_ref()
+                    .and_then(|s| s.downcast_ref::<reqwest::Error>())
+                    .expect("source should be a reqwest error");
+                assert!(
+                    reqwest_err.is_timeout(),
+                    "expected a client timeout, got: {reqwest_err}"
+                );
+            }
+            other => panic!("expected timeout error, got {other:?}"),
+        }
+
+        server.verify().await;
+    }
 
     #[test]
     fn retry_config_backoff_calculation() {
