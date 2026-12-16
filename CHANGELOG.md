@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Fixed
+- Preserve generation options and function tool declarations in Gemini chat requests:
+  accept `parallel_tool_calls: true` (reject only `false`), and map OpenAI JSON Schemas to
+  Gemini's `responseJsonSchema` / `parametersJsonSchema` fields, which accept the full JSON
+  Schema shapes the OpenAPI-subset `parameters` field rejects
+  (https://ai.google.dev/api/generate-content).
 - Preserve OpenAI cached prompt token usage for cache-aware cost accounting.
 - Reject HTTP error responses when downloading generated video content.
 - Retry replayable JSON requests on transient failures.
