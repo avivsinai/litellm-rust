@@ -43,6 +43,7 @@ pub async fn chat(client: &Client, cfg: &ProviderConfig, req: ChatRequest) -> Re
     }
 
     let (resp, _headers) = send_json::<Value>(builder).await?;
+    validate_safety(&resp)?;
     let (content, reasoning) = split_text_and_reasoning(&resp);
     let usage = parse_usage(&resp);
     let debug = env::var("LITELLM_GEMINI_DEBUG").ok().as_deref() == Some("1")
@@ -776,6 +777,67 @@ fn extract_images_from_predictions(resp: &Value) -> Vec<ImageData> {
         }
     }
     images
+}
+
+/// Finish reasons that mean Gemini withheld the generated text because of a
+/// content policy (safety, copyright/recitation, PII, blocklist, language).
+const BLOCKING_FINISH_REASONS: &[&str] = &[
+    "SAFETY",
+    "RECITATION",
+    "LANGUAGE",
+    "BLOCKLIST",
+    "PROHIBITED_CONTENT",
+    "SPII",
+    "ESCALATION",
+    "IMAGE_SAFETY",
+];
+
+/// Surface Gemini prompt- and generation-time safety blocks as errors.
+///
+/// A blocked prompt returns `promptFeedback.blockReason` with no candidates,
+/// and a blocked generation returns a blocking `finishReason` with no text;
+/// without this check both silently produce empty content. Mirrors
+/// Anthropic's `validate_stop_reason` refusal handling.
+fn validate_safety(resp: &Value) -> Result<()> {
+    if let Some(reason) = resp
+        .pointer("/promptFeedback/blockReason")
+        .and_then(Value::as_str)
+    {
+        return Err(LiteLLMError::Refusal {
+            text: format!("prompt blocked by Gemini safety filters ({reason})"),
+            usage: Box::new(parse_usage(resp)),
+        });
+    }
+    let has_text = resp
+        .pointer("/candidates/0/content/parts")
+        .and_then(Value::as_array)
+        .is_some_and(|parts| {
+            parts.iter().any(|part| {
+                // "thought": true parts are hidden reasoning, never user-visible
+                // text; a thought-only answer with a blocking finishReason is
+                // still a block.
+                part.get("thought").and_then(Value::as_bool) != Some(true)
+                    && part
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .is_some_and(|t| !t.trim().is_empty())
+            })
+        });
+    if has_text {
+        return Ok(());
+    }
+    if let Some(reason) = resp
+        .pointer("/candidates/0/finishReason")
+        .and_then(Value::as_str)
+    {
+        if BLOCKING_FINISH_REASONS.contains(&reason) {
+            return Err(LiteLLMError::Refusal {
+                text: format!("response blocked by Gemini safety filters ({reason})"),
+                usage: Box::new(parse_usage(resp)),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Split the first candidate's text parts into visible content and
