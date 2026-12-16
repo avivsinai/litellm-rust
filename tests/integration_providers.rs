@@ -1273,6 +1273,42 @@ mod anthropic_tests {
         );
     }
 
+    /// Anthropic rejects `disable_parallel_tool_use` on `{type: "none"}`, and a
+    /// `tool_choice` without tools.
+    #[tokio::test]
+    async fn parallel_tool_calls_false_adds_no_flag_anthropic_rejects() {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"content": []})))
+            .mount(&mock_server)
+            .await;
+        let cfg = ProviderConfig {
+            base_url: Some(mock_server.uri()),
+            api_key: Some("test-key".to_string()),
+            ..Default::default()
+        };
+        let mut none = simple_chat_request("claude-sonnet-5");
+        none.tools = Some(json!([{"name": "weather", "input_schema": {"type": "object"}}]));
+        none.tool_choice = Some(json!("none"));
+        none.parallel_tool_calls = Some(false);
+        anthropic::chat(&make_client(), &cfg, none).await.unwrap();
+
+        let mut no_tools = simple_chat_request("claude-sonnet-5");
+        no_tools.parallel_tool_calls = Some(false);
+        anthropic::chat(&make_client(), &cfg, no_tools)
+            .await
+            .unwrap();
+
+        let requests = mock_server.received_requests().await.unwrap();
+        let bodies: Vec<Value> = requests
+            .iter()
+            .map(|request| serde_json::from_slice(&request.body).unwrap())
+            .collect();
+        assert_eq!(bodies[0]["tool_choice"], json!({"type": "none"}));
+        assert!(bodies[1].get("tool_choice").is_none());
+    }
+
     /// Verifies successful chat completion extracts text from content blocks.
     #[tokio::test]
     async fn chat_completion_extracts_text_from_content_blocks() {

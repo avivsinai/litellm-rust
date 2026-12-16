@@ -193,14 +193,17 @@ fn build_anthropic_body(
     }
     // Anthropic disables parallel tool use via a flag on `tool_choice`.
     // `false` sets the flag (with the default `{type: "auto"}` choice when no
-    // choice was given); `true` needs no change.
-    if req.parallel_tool_calls == Some(false) {
+    // choice was given); `true` needs no change. Anthropic rejects a
+    // `tool_choice` without tools, and `none` does not accept the flag.
+    if req.parallel_tool_calls == Some(false) && body.get("tools").is_some() {
         let choice = body
             .as_object_mut()
             .unwrap()
             .entry("tool_choice")
             .or_insert_with(|| serde_json::json!({"type": "auto"}));
-        choice["disable_parallel_tool_use"] = serde_json::json!(true);
+        if choice["type"] != "none" {
+            choice["disable_parallel_tool_use"] = serde_json::json!(true);
+        }
     }
 
     if let Some(ref metadata) = req.metadata {
@@ -605,7 +608,10 @@ fn anthropic_tool_choice(choice: &Value) -> Result<Value> {
         }
         // Native Anthropic choices ({type: "auto"|"any"|"tool", ...}) pass
         // through unchanged.
-        _ => Ok(choice.clone()),
+        Value::Object(_) => Ok(choice.clone()),
+        _ => Err(LiteLLMError::Unsupported(
+            "anthropic tool_choice must be a string or an object".into(),
+        )),
     }
 }
 
@@ -723,7 +729,8 @@ fn parse_data_url(url: &str, override_format: Option<&str>) -> Result<(String, S
 
 #[cfg(test)]
 mod tests {
-    use super::model_supports_output_config;
+    use super::{anthropic_tool_choice, model_supports_output_config};
+    use serde_json::json;
 
     #[test]
     fn latest_claude_models_support_structured_outputs() {
@@ -745,5 +752,11 @@ mod tests {
         assert!(model_supports_output_config("claude-sonnet-4-5"));
         assert!(model_supports_output_config("claude-haiku-4-5"));
         assert!(!model_supports_output_config("claude-3-7-sonnet-20250219"));
+    }
+
+    #[test]
+    fn tool_choice_rejects_values_that_are_not_a_string_or_object() {
+        assert!(anthropic_tool_choice(&json!(1)).is_err());
+        assert!(anthropic_tool_choice(&json!(["auto"])).is_err());
     }
 }
