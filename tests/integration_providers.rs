@@ -2234,6 +2234,65 @@ mod gemini_chat_tests {
         .unwrap();
         assert!(resp.tool_calls.is_none());
     }
+
+    /// Regression: a safety-blocked Gemini chat must surface an error instead of
+    /// silently returning empty content. Covers both block shapes: a blocked
+    /// prompt (`promptFeedback.blockReason`, no candidates) and a blocked
+    /// generation (blocking `finishReason` on a candidate with no text parts).
+    #[tokio::test]
+    async fn chat_completion_errors_on_gemini_safety_block() {
+        for (body, expected_fragment) in [
+            (
+                json!({
+                    "promptFeedback": { "blockReason": "SAFETY" },
+                    "usageMetadata": { "promptTokenCount": 8, "totalTokenCount": 8 }
+                }),
+                "prompt blocked by Gemini safety filters (SAFETY)",
+            ),
+            (
+                json!({
+                    "candidates": [{
+                        "content": { "role": "model", "parts": [
+                            { "text": "(internal reasoning)", "thought": true }
+                        ] },
+                        "finishReason": "SAFETY"
+                    }],
+                    "usageMetadata": {
+                        "promptTokenCount": 8,
+                        "candidatesTokenCount": 0,
+                        "totalTokenCount": 8
+                    }
+                }),
+                "response blocked by Gemini safety filters (SAFETY)",
+            ),
+        ] {
+            let mock_server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/models/gemini-2.5-flash:generateContent"))
+                .and(header("x-goog-api-key", "test-key"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .mount(&mock_server)
+                .await;
+            let cfg = ProviderConfig {
+                base_url: Some(mock_server.uri()),
+                api_key: Some("test-key".to_string()),
+                ..Default::default()
+            };
+            let err = gemini::chat(
+                &make_client(),
+                &cfg,
+                simple_chat_request("gemini-2.5-flash"),
+            )
+            .await
+            .expect_err("safety block must error, not return empty content");
+            match err {
+                LiteLLMError::Refusal { text, .. } => {
+                    assert!(text.contains(expected_fragment), "got: {text}");
+                }
+                other => panic!("expected Refusal, got: {other:?}"),
+            }
+        }
+    }
 }
 
 // =============================================================================
