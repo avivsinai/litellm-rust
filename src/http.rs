@@ -70,18 +70,21 @@ pub async fn send_json<T: serde::de::DeserializeOwned>(
 
 /// Send a JSON request with custom retry configuration.
 ///
-/// Note: Due to reqwest::RequestBuilder not implementing Clone, the retry config
-/// is currently unused for direct builder calls. Use `with_retry` for retryable requests.
-#[allow(unused_variables)]
+/// Requests with streaming bodies cannot be replayed and are sent only once.
 pub async fn send_json_with_retry<T: serde::de::DeserializeOwned>(
     req: reqwest::RequestBuilder,
     retry_config: &RetryConfig,
 ) -> Result<(T, HeaderMap)> {
-    // We need to clone the request for retries, but RequestBuilder doesn't implement Clone.
-    // Instead, we'll try to build the request and handle retries at a higher level.
-    // For now, we execute once - the retry logic should be applied at the call site
-    // where the builder can be recreated.
-    send_json_once(req).await
+    let Some(replayable) = req.try_clone() else {
+        return send_json_once(req).await;
+    };
+
+    with_retry(retry_config, || async {
+        replayable
+            .try_clone()
+            .ok_or_else(|| LiteLLMError::Config("request body is not replayable".into()))
+    })
+    .await
 }
 
 /// Execute a request once without retries.
@@ -158,7 +161,13 @@ where
                 )));
             }
             Err(e) => {
-                // Network errors are retryable
+                // Client timeouts are not retryable: the provider may have already
+                // run the request, so re-sending could duplicate work and cost.
+                if e.is_timeout() {
+                    return Err(LiteLLMError::from(e));
+                }
+
+                // Other network errors are retryable
                 if attempt < retry_config.max_retries {
                     let backoff = retry_config.backoff_duration(attempt);
                     sleep(backoff).await;
@@ -196,6 +205,54 @@ mod tests {
     use serde::Deserialize;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn with_retry_does_not_retry_client_timeout() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"value": "ok"}))
+                    .set_delay(Duration::from_millis(200)),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_millis(50))
+            .build()
+            .unwrap();
+        let config = RetryConfig {
+            max_retries: 3,
+            ..RetryConfig::default()
+        };
+
+        let err = with_retry::<TestPayload, _, _>(&config, || {
+            let url = format!("{}/", server.uri());
+            let client = client.clone();
+            async move { Ok(client.get(url)) }
+        })
+        .await
+        .unwrap_err();
+
+        match err {
+            LiteLLMError::Http { source, .. } => {
+                let reqwest_err = source
+                    .as_ref()
+                    .and_then(|s| s.downcast_ref::<reqwest::Error>())
+                    .expect("source should be a reqwest error");
+                assert!(
+                    reqwest_err.is_timeout(),
+                    "expected a client timeout, got: {reqwest_err}"
+                );
+            }
+            other => panic!("expected timeout error, got {other:?}"),
+        }
+
+        server.verify().await;
+    }
 
     #[test]
     fn retry_config_backoff_calculation() {

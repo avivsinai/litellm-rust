@@ -92,6 +92,38 @@ mod openai_compat_tests {
         assert_eq!(resp.response_id, Some("chatcmpl-123".to_string()));
     }
 
+    /// A transient 503 must not escape while the retry policy has attempts left.
+    #[tokio::test]
+    async fn chat_completion_retries_transient_503() {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(503).set_body_string("temporary"))
+            .up_to_n_times(1)
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "chatcmpl-retry",
+                "choices": [{"message": {"content": "ok"}}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+            })))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+        let cfg = ProviderConfig {
+            base_url: Some(mock_server.uri()),
+            api_key: Some("test-key".to_string()),
+            ..Default::default()
+        };
+
+        let response = openai_compat::chat(&make_client(), &cfg, simple_chat_request("gpt-4"))
+            .await
+            .expect("automatic retry should recover from one 503");
+        assert_eq!(response.content, "ok");
+    }
+
     /// Cached prompt tokens must remain available for cache-aware accounting.
     #[tokio::test]
     async fn openai_transports_preserve_cached_prompt_token_usage() {
