@@ -2180,6 +2180,93 @@ mod image_generation_tests {
 mod gemini_chat_tests {
     use super::*;
 
+    #[tokio::test]
+    async fn chat_completion_maps_generation_options_and_function_tools() {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/models/gemini-3-flash-preview:generateContent"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "candidates": [{"content": {"role": "model", "parts": [{"text": "ok"}]}}]
+            })))
+            .mount(&mock_server)
+            .await;
+        let cfg = ProviderConfig {
+            base_url: Some(mock_server.uri()),
+            api_key: Some("test-key".to_string()),
+            ..Default::default()
+        };
+        let mut req = simple_chat_request("gemini-3-flash-preview");
+        req.max_completion_tokens = Some(25);
+        req.top_p = Some(0.8);
+        req.stop = Some(json!(["STOP"]));
+        // Full JSON Schema shape (additionalProperties) that Gemini's
+        // OpenAPI-subset `responseSchema` field would reject with 400.
+        req.response_format = Some(json!({
+            "type": "json_schema",
+            "json_schema": {
+                "name": "answer",
+                "strict": true,
+                "schema": {
+                    "type": "object",
+                    "properties": {"answer": {"type": "string"}},
+                    "required": ["answer"],
+                    "additionalProperties": false
+                }
+            }
+        }));
+        // Some(true) must pass through — OpenAI-style callers send it by default.
+        req.parallel_tool_calls = Some(true);
+        req.tools = Some(json!([{
+            "type": "function",
+            "function": {
+                "name": "weather",
+                "description": "Get weather",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}},
+                    "required": ["city"],
+                    "additionalProperties": false
+                },
+                "strict": true
+            }
+        }]));
+
+        gemini::chat(&make_client(), &cfg, req).await.unwrap();
+
+        let requests = mock_server.received_requests().await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(
+            body,
+            json!({
+                "contents": [{"role": "user", "parts": [{"text": "Hello"}]}],
+                "generationConfig": {
+                    "maxOutputTokens": 25,
+                    "topP": 0.8f32,
+                    "stopSequences": ["STOP"],
+                    "responseMimeType": "application/json",
+                    "responseJsonSchema": {
+                        "type": "object",
+                        "properties": {"answer": {"type": "string"}},
+                        "required": ["answer"],
+                        "additionalProperties": false
+                    }
+                },
+                "tools": [{"functionDeclarations": [{
+                    "name": "weather",
+                    "description": "Get weather",
+                    "parametersJsonSchema": {
+                        "type": "object",
+                        "properties": {"city": {"type": "string"}},
+                        "required": ["city"],
+                        "additionalProperties": false
+                    }
+                }]}]
+            }),
+            "Gemini must receive generation options, responseJsonSchema, and \
+             parametersJsonSchema function declarations (strict flag dropped)"
+        );
+    }
+
     /// Gemini `functionCall` parts map to OpenAI-shape tool_calls so consumers
     /// can use a single dispatch path across providers. Gemini supplies no call
     /// ids, so they are synthesized as `call_<part_idx>` — note the text part at
@@ -2270,6 +2357,65 @@ mod gemini_chat_tests {
         .await
         .unwrap();
         assert!(resp.tool_calls.is_none());
+    }
+
+    /// Regression: a safety-blocked Gemini chat must surface an error instead of
+    /// silently returning empty content. Covers both block shapes: a blocked
+    /// prompt (`promptFeedback.blockReason`, no candidates) and a blocked
+    /// generation (blocking `finishReason` on a candidate with no text parts).
+    #[tokio::test]
+    async fn chat_completion_errors_on_gemini_safety_block() {
+        for (body, expected_fragment) in [
+            (
+                json!({
+                    "promptFeedback": { "blockReason": "SAFETY" },
+                    "usageMetadata": { "promptTokenCount": 8, "totalTokenCount": 8 }
+                }),
+                "prompt blocked by Gemini safety filters (SAFETY)",
+            ),
+            (
+                json!({
+                    "candidates": [{
+                        "content": { "role": "model", "parts": [
+                            { "text": "(internal reasoning)", "thought": true }
+                        ] },
+                        "finishReason": "SAFETY"
+                    }],
+                    "usageMetadata": {
+                        "promptTokenCount": 8,
+                        "candidatesTokenCount": 0,
+                        "totalTokenCount": 8
+                    }
+                }),
+                "response blocked by Gemini safety filters (SAFETY)",
+            ),
+        ] {
+            let mock_server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/models/gemini-2.5-flash:generateContent"))
+                .and(header("x-goog-api-key", "test-key"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .mount(&mock_server)
+                .await;
+            let cfg = ProviderConfig {
+                base_url: Some(mock_server.uri()),
+                api_key: Some("test-key".to_string()),
+                ..Default::default()
+            };
+            let err = gemini::chat(
+                &make_client(),
+                &cfg,
+                simple_chat_request("gemini-2.5-flash"),
+            )
+            .await
+            .expect_err("safety block must error, not return empty content");
+            match err {
+                LiteLLMError::Refusal { text, .. } => {
+                    assert!(text.contains(expected_fragment), "got: {text}");
+                }
+                other => panic!("expected Refusal, got: {other:?}"),
+            }
+        }
     }
 }
 
