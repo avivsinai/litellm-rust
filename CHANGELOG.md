@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (https://ai.google.dev/api/generate-content).
 - Preserve OpenAI cached prompt token usage for cache-aware cost accounting.
 - Reject HTTP error responses when downloading generated video content.
+- Retry replayable JSON requests on transient failures.
 
 ## [0.5.8] - 2026-12-14
 ### Fixed
