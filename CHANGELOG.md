@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Preserve OpenAI cached prompt token usage for cache-aware cost accounting.
 - Reject HTTP error responses when downloading generated video content.
 - Retry replayable JSON requests on transient failures.
+- Preserve Anthropic tool-call history, translate OpenAI tool shapes (native and server tools pass through), map `parallel_tool_calls` to `disable_parallel_tool_use`, and stream tool/usage events without fabricated totals.
 - Surface Gemini chat prompt blocks (`promptFeedback.blockReason`) and blocking
   finish reasons with no text as `Refusal` errors instead of empty content.
 
