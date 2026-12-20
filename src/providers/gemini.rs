@@ -347,8 +347,9 @@ fn gemini_tool_config(choice: Option<&Value>) -> Result<Option<Value>> {
 ///   `thinkingBudget`.
 /// - `reasoning_effort` is used only when `thinking` did not already set a
 ///   budget or a level, because Gemini rejects both in one request.
-///   - Gemini 3 and newer take a `thinkingLevel`: `low`, `medium`, `high`
-///     become `LOW`, `MEDIUM`, `HIGH`; `minimal`, `none` and `disable` become
+///   - Gemini 3 and newer take a `thinkingLevel`: `low`, `medium`, `high`,
+///     `xhigh` become `LOW`, `MEDIUM`, `HIGH`, `XHIGH` (only Gemini 4 Neon,
+///     Hydrogen and Helium accept `XHIGH`); `minimal`, `none` and `disable` become
 ///     `LOW`. Gemini 3 cannot turn thinking off, and not every Gemini 3 model
 ///     accepts `MINIMAL`, so `LOW` is the lowest level that all of them take.
 ///   - Older models reject `thinkingLevel`, so the effort becomes a
@@ -420,7 +421,7 @@ fn build_thinking_config(
 
 fn unsupported_reasoning_effort(effort: &str) -> LiteLLMError {
     LiteLLMError::Config(format!(
-        "unsupported gemini reasoning_effort `{effort}`; expected none, disable, minimal, low, medium, or high"
+        "unsupported gemini reasoning_effort `{effort}`; expected none, disable, minimal, low, medium, high, or xhigh"
     ))
 }
 
@@ -448,6 +449,8 @@ fn effort_to_thinking_level(effort: &str) -> Option<&'static str> {
         "none" | "disable" | "minimal" | "low" => Some("LOW"),
         "medium" => Some("MEDIUM"),
         "high" => Some("HIGH"),
+        // Gemini 4 Neon, Hydrogen and Helium only; other models reject it.
+        "xhigh" => Some("XHIGH"),
         _ => None,
     }
 }

@@ -3220,6 +3220,11 @@ mod gemini_stream_embedding_thinking_tests {
                 "none",
                 json!({ "thinkingBudget": 128, "includeThoughts": false }),
             ),
+            (
+                "gemini-4-neon",
+                "xhigh",
+                json!({ "thinkingLevel": "XHIGH", "includeThoughts": true }),
+            ),
         ];
         for (model, _, thinking_config) in &cases {
             Mock::given(method("POST"))
