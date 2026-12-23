@@ -181,27 +181,51 @@ jobs:
           PR_NUMBER: ${{ steps.pr.outputs.number }}
           SHA: ${{ steps.pr.outputs.sha }}
         run: |
-          # GITHUB_TOKEN-pushed PRs spawn a pull_request CI suite, but
-          # first-party approval and GitHub's async enqueue can delay it
-          # past a short poll. Discover every exact-SHA suite for ~8 minutes
+          # GITHUB_TOKEN-pushed PRs spawn pull_request CI and CodeQL suites, but
+          # first-party approval and GitHub's async enqueue can delay them past
+          # a short poll. Discover every exact-SHA suite for ~8 minutes
           # regardless of state, approve the approval-held subset when it
           # appears — a 403/404 here is a real configuration failure — and
-          # prove every discovered suite to completion below. If none
+          # prove every discovered suite to completion below. If CI none
           # appears, continue: the workflow_dispatch suite is the
-          # authoritative validation for merge.
+          # authoritative validation for merge. If CodeQL none appears, warn
+          # and continue (CodeQL is not authoritative for this merge, but a
+          # run that appears and fails blocks it, and leaving one held keeps
+          # a false red run and the Scorecard SAST coverage gap open).
+          discover() {
+            gh run list --workflow "$1" --commit "$SHA" --event pull_request \
+              --json databaseId --jq '.[].databaseId'
+          }
+          approve_held() {
+            gh run list --workflow "$1" --commit "$SHA" --event pull_request \
+              --json databaseId,conclusion --jq '.[] | select(.conclusion == "action_required") | .databaseId'
+          }
           pr_suite_runs=""
+          codeql_runs=""
           for _ in $(seq 1 96); do
-            pr_suite_runs=$(gh run list --workflow ci.yml --commit "$SHA" --event pull_request \
-              --json databaseId --jq '.[].databaseId')
-            [[ -n "$pr_suite_runs" ]] && break
+            pr_suite_runs=$(discover ci.yml)
+            codeql_runs=$(discover codeql.yml)
+            [[ -n "$pr_suite_runs" && -n "$codeql_runs" ]] && break
             sleep 5
           done
           if [[ -z "$pr_suite_runs" ]]; then
             echo "warning: no pull_request CI suite appeared for $SHA; continuing with the workflow_dispatch CI path" >&2
           fi
-          held_runs=$(gh run list --workflow ci.yml --commit "$SHA" --event pull_request \
+          if [[ -z "$codeql_runs" ]]; then
+            echo "warning: no pull_request CodeQL run appeared for $SHA; continuing without a CodeQL result" >&2
+          fi
+          held_ci=$(gh run list --workflow ci.yml --commit "$SHA" --event pull_request \
             --json databaseId,conclusion --jq '.[] | select(.conclusion == "action_required") | .databaseId')
-          for run in $held_runs; do
+          for run in $held_ci; do
+            gh api -X POST "repos/$GITHUB_REPOSITORY/actions/runs/$run/approve"
+          done
+          # Approve only action_required CodeQL runs; anything else is left
+          # alone. A held CodeQL run left unapproved turns into a red failure
+          # when the merge deletes its branch, and keeps the Scorecard SAST
+          # alert's coverage low.
+          held_codeql=$(gh run list --workflow codeql.yml --commit "$SHA" --event pull_request \
+            --json databaseId,conclusion --jq '.[] | select(.conclusion == "action_required") | .databaseId')
+          for run in $held_codeql; do
             gh api -X POST "repos/$GITHUB_REPOSITORY/actions/runs/$run/approve"
           done
 
@@ -226,12 +250,37 @@ jobs:
           # Wait for EVERY suite in play — merging on required checks alone
           # would let MSRV, docs, cargo-deny, or gitleaks fail after the data
           # is already on main, and an unfinished PR suite could race the
-          # merge.
-          for watched in $run_id $pr_suite_runs; do
+          # merge. CI and CodeQL are polled in the same window, not one after
+          # the other: a sequential watch could spend the job's 30-minute
+          # budget on CI and never prove CodeQL. CodeQL's own timeout is 30
+          # minutes but normally finishes in ~4 (observed 2026-12-21); the
+          # job budget is the hard stop.
+          watch_one() {
+            local watched="$1"
             if ! gh run watch "$watched" --exit-status --interval 30; then
-              gh pr comment "$PR_NUMBER" --body "Daily registry refresh failed validation CI (run $watched). The next scheduled run force-pushes a fresh attempt from current main."
-              exit 1
+              gh pr comment "$PR_NUMBER" --body "Daily registry refresh failed validation (run $watched). The next scheduled run force-pushes a fresh attempt from current main."
+              return 1
             fi
+          }
+          failed=""
+          watch_one "$run_id" & pid_ci=$!
+          codeql_pid=""
+          if [[ -n "$codeql_runs" ]]; then
+            (
+              for watched in $codeql_runs; do watch_one "$watched" || exit 1; done
+            ) & codeql_pid=$!
+          fi
+          # The dispatched CI run must be watched to completion before merge;
+          # CodeQL rides alongside.
+          wait "$pid_ci" || failed=ci
+          if [[ -n "$codeql_pid" ]]; then
+            wait "$codeql_pid" || failed="$failed codeql"
+          fi
+          if [[ -n "$failed" ]]; then
+            exit 1
+          fi
+          for watched in $pr_suite_runs; do
+            watch_one "$watched" || exit 1
           done
 
           # Merge bound to the exact commit CI validated; fail loudly if the
