@@ -14,6 +14,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   refusal) text and the usage, but not `tool_calls`, `reasoning` or `response_id`. Anthropic and the
   Responses transport already did this.
 
+### Fixed
+- Do not send a POST again when the connection drops after it was made: the provider may have run
+  and billed the request. One dropped call used to send up to 4. Refused connections and GET polls
+  are still retried.
+- Wait for the seconds in `retry-after` before a retry, up to the maximum backoff (30 s by default).
+- Retry HTTP 529 (Anthropic overloaded).
+
 ## [0.5.10] - 2026-12-20
 ### Fixed
 - Map Gemini `reasoning_effort: "xhigh"` to `thinkingLevel: XHIGH` for Gemini 4 Neon,

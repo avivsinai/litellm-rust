@@ -20,7 +20,7 @@ Minimal Rust SDK port of [LiteLLM](https://github.com/BerriAI/litellm) (library 
 - **Image generation** (OpenAI DALL-E / GPT Image)
 - **Video generation** (Gemini Veo, OpenAI Sora)
 - **Model routing** with `provider/model` format
-- **Automatic retry** with exponential backoff
+- **Automatic retry** with exponential backoff or the provider's `retry-after`; a POST is not re-sent once its connection was made and then failed
 - **Cost tracking** via response headers
 - **Embedded model registry** with pricing and context window data
 - **Daily model registry refreshes** from LiteLLM's canonical catalog

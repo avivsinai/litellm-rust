@@ -29,7 +29,7 @@ MSRV is Rust 1.88. CI also runs `cargo-deny` (dependency audit, configured in `d
 - `router.rs` — Parses `"provider/model"` strings, resolves provider config with built-in defaults for openai/anthropic/gemini/openrouter/xai/zai
 - `config.rs` — `Config`, `ProviderConfig`, `ProviderKind` enum (OpenAICompatible, Anthropic, Gemini)
 - `providers/` — One file per provider family. Each exports free functions: `chat()`, `chat_stream()`, `embeddings()`, etc.
-- `http.rs` — Retry logic with exponential backoff. Retries 5xx, 429, 408. 16MB SSE buffer limit.
+- `http.rs` — Retry logic with exponential backoff. Retries 408, 429, 502, 503, 504 and 529, waiting for `retry-after` up to the max backoff. A dropped connection or a timeout never re-sends a paid POST. 16MB SSE buffer limit.
 - `stream.rs` — SSE parsers: `parse_sse_stream()` (OpenAI-style) and `parse_anthropic_sse_stream()`. Uses `async-stream` macros.
 - `registry.rs` — Embedded model pricing/context data loaded via `include_str!()` from `data/model_prices_and_context_window.json`
 - `types.rs` — All request/response DTOs. Multimodal content support (images, audio, files).
