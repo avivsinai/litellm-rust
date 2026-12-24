@@ -1,5 +1,5 @@
 use crate::error::{LiteLLMError, Result};
-use reqwest::header::HeaderMap;
+use reqwest::header::{HeaderMap, RETRY_AFTER};
 use reqwest::StatusCode;
 use std::time::Duration;
 use tokio::time::sleep;
@@ -45,18 +45,24 @@ impl RetryConfig {
         let clamped_ms = backoff_ms.min(self.max_backoff_ms as f64) as u64;
         Duration::from_millis(clamped_ms)
     }
+
+    /// Wait as long as `retry-after` asks, but at most `max_backoff_ms`. Without
+    /// the header, or with its HTTP-date form, use the exponential backoff.
+    fn retry_delay(&self, attempt: u32, headers: &HeaderMap) -> Duration {
+        headers
+            .get(RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse().ok())
+            .map_or_else(
+                || self.backoff_duration(attempt),
+                |secs| Duration::from_secs(secs).min(Duration::from_millis(self.max_backoff_ms)),
+            )
+    }
 }
 
-/// Determines if a status code is retryable
+/// Determines if a status code is retryable. 529 is Anthropic's "overloaded".
 fn is_retryable_status(status: StatusCode) -> bool {
-    matches!(
-        status,
-        StatusCode::TOO_MANY_REQUESTS
-            | StatusCode::SERVICE_UNAVAILABLE
-            | StatusCode::GATEWAY_TIMEOUT
-            | StatusCode::BAD_GATEWAY
-            | StatusCode::REQUEST_TIMEOUT
-    )
+    matches!(status.as_u16(), 408 | 429 | 502 | 503 | 504 | 529)
 }
 
 /// Send a JSON request and parse the response.
@@ -113,6 +119,10 @@ pub async fn send_json_once<T: serde::de::DeserializeOwned>(
 /// Helper to execute a request-building closure with retry logic.
 ///
 /// The closure should build and return a fresh RequestBuilder for each attempt.
+///
+/// Retries 408, 429, 502, 503, 504 and 529 answers. After a send error, a request
+/// that is not a safe method (such as a paid POST) is sent again only if the
+/// connection was never made. Client timeouts are never retried.
 pub async fn with_retry<T, F, Fut>(
     retry_config: &RetryConfig,
     mut build_request: F,
@@ -125,10 +135,11 @@ where
     let mut last_error = None;
 
     for attempt in 0..=retry_config.max_retries {
-        let req = build_request().await?;
-        let resp = req.send().await;
+        let (client, req) = build_request().await?.build_split();
+        let req = req?;
+        let is_safe = req.method().is_safe();
 
-        match resp {
+        match client.execute(req).await {
             Ok(response) => {
                 let status = response.status();
                 let headers = response.headers().clone();
@@ -142,8 +153,7 @@ where
 
                 // Check if this is a retryable error
                 if is_retryable_status(status) && attempt < retry_config.max_retries {
-                    let backoff = retry_config.backoff_duration(attempt);
-                    sleep(backoff).await;
+                    sleep(retry_config.retry_delay(attempt, &headers)).await;
                     last_error = Some(LiteLLMError::http(format!(
                         "http {}: {}",
                         status.as_u16(),
@@ -161,13 +171,12 @@ where
                 )));
             }
             Err(e) => {
-                // Client timeouts are not retryable: the provider may have already
+                // After a timeout or a dropped connection the provider may have already
                 // run the request, so re-sending could duplicate work and cost.
-                if e.is_timeout() {
+                if e.is_timeout() || !(is_safe || e.is_connect()) {
                     return Err(LiteLLMError::from(e));
                 }
 
-                // Other network errors are retryable
                 if attempt < retry_config.max_retries {
                     let backoff = retry_config.backoff_duration(attempt);
                     sleep(backoff).await;
@@ -254,6 +263,84 @@ mod tests {
         server.verify().await;
     }
 
+    /// A server that got the whole request may have run and billed it, even if it
+    /// then drops the connection without an answer.
+    #[tokio::test]
+    async fn with_retry_resends_a_post_only_when_the_connection_was_never_made() {
+        let dropping = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dropping_url = format!("http://{}/", dropping.local_addr().unwrap());
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = dropping.accept().await.unwrap();
+                let _ = stream.read(&mut [0_u8; 1024]).await;
+            }
+        });
+        let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let refused_url = format!("http://{}/", closed.local_addr().unwrap());
+        drop(closed);
+
+        let config = RetryConfig {
+            max_retries: 3,
+            initial_backoff_ms: 0,
+            ..RetryConfig::default()
+        };
+        let client = reqwest::Client::new();
+        for (case, method, url, expected_sends) in [
+            ("dropped POST", reqwest::Method::POST, &dropping_url, 1),
+            ("dropped GET", reqwest::Method::GET, &dropping_url, 4),
+            ("refused POST", reqwest::Method::POST, &refused_url, 4),
+        ] {
+            let mut sends = 0;
+            with_retry::<TestPayload, _, _>(&config, || {
+                sends += 1;
+                let req = client.request(method.clone(), url);
+                async move { Ok(req) }
+            })
+            .await
+            .unwrap_err();
+            assert_eq!(sends, expected_sends, "sends for a {case}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn with_retry_waits_for_retry_after_up_to_max_backoff() {
+        // Without this the pool's idle timer would also move the paused clock.
+        let client = reqwest::Client::builder()
+            .pool_idle_timeout(None)
+            .build()
+            .unwrap();
+        for (status, retry_after, expected_secs) in
+            [(429, "0", 0), (503, "5", 5), (429, "3600", 30)]
+        {
+            let server = wiremock::MockServer::start().await;
+            wiremock::Mock::given(wiremock::matchers::method("POST"))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(status)
+                        .insert_header("retry-after", retry_after),
+                )
+                .up_to_n_times(1)
+                .mount(&server)
+                .await;
+            wiremock::Mock::given(wiremock::matchers::method("POST"))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"value": "ok"})),
+                )
+                .mount(&server)
+                .await;
+
+            let started = tokio::time::Instant::now();
+            send_json::<TestPayload>(client.post(server.uri()))
+                .await
+                .unwrap();
+            assert_eq!(
+                started.elapsed().as_secs(),
+                expected_secs,
+                "wait after a {status} with retry-after: {retry_after}"
+            );
+        }
+    }
+
     #[test]
     fn retry_config_backoff_calculation() {
         let config = RetryConfig {
@@ -278,6 +365,10 @@ mod tests {
         assert!(is_retryable_status(StatusCode::GATEWAY_TIMEOUT));
         assert!(is_retryable_status(StatusCode::BAD_GATEWAY));
         assert!(is_retryable_status(StatusCode::REQUEST_TIMEOUT));
+        assert!(
+            is_retryable_status(StatusCode::from_u16(529).unwrap()),
+            "529 (Anthropic overloaded) must be retryable"
+        );
 
         assert!(!is_retryable_status(StatusCode::OK));
         assert!(!is_retryable_status(StatusCode::BAD_REQUEST));

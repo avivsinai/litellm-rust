@@ -20,7 +20,7 @@ Minimal Rust SDK port of [LiteLLM](https://github.com/BerriAI/litellm) (library 
 - **Image generation** (OpenAI DALL-E / GPT Image)
 - **Video generation** (Gemini Veo, OpenAI Sora)
 - **Model routing** with `provider/model` format
-- **Automatic retry** with exponential backoff
+- **Automatic retry** with exponential backoff or the provider's `retry-after`; a POST is not re-sent once its connection was made and then failed
 - **Cost tracking** via response headers
 - **Embedded model registry** with pricing and context window data
 - **Daily model registry refreshes** from LiteLLM's canonical catalog
@@ -190,6 +190,7 @@ The MSRV is **Rust 1.88**. This is verified in CI.
 - xAI uses OpenAI-compatible endpoints. Configure provider `xai` with base URL `https://api.x.ai/v1` and `XAI_API_KEY`.
 - Z.AI uses OpenAI-compatible endpoints. The built-in `zai` route uses `https://api.z.ai/api/paas/v4` and `ZAI_API_KEY`.
 - Model IDs are passed through to providers rather than allow-listed. The embedded registry is used for pricing and context metadata and is refreshed daily by an automated pull request that merges itself once validation CI passes; failed refreshes surface as a GitHub issue and retry the next day.
+- A non-streaming chat answer that hits the output limit returns `LiteLLMError::Truncated`, and a filtered or refused answer returns `LiteLLMError::Refusal`. Both carry the partial (or refusal) text and the usage.
 - This crate intentionally excludes LiteLLM proxy/server features.
 
 ## Contributing

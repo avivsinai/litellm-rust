@@ -30,11 +30,13 @@ struct OpenAIChatResponse {
 #[derive(Debug, Deserialize)]
 struct OpenAIChoice {
     message: OpenAIMessage,
+    finish_reason: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
 struct OpenAIMessage {
     content: Option<Value>,
+    refusal: Option<Value>,
     reasoning_content: Option<String>,
     reasoning: Option<String>,
     reasoning_details: Option<Value>,
@@ -596,6 +598,9 @@ pub async fn chat(client: &Client, cfg: &ProviderConfig, req: ChatRequest) -> Re
     if usage.cost_usd.is_none() {
         usage.cost_usd = header_cost;
     }
+    if let Some(choice) = parsed.choices.first() {
+        validate_stop_reason(choice, &content, &usage)?;
+    }
 
     Ok(ChatResponse {
         content,
@@ -605,6 +610,34 @@ pub async fn chat(client: &Client, cfg: &ProviderConfig, req: ChatRequest) -> Re
         response_id: parsed.id,
         header_cost,
         raw: None,
+    })
+}
+
+fn validate_stop_reason(choice: &OpenAIChoice, content: &str, usage: &Usage) -> Result<()> {
+    let finish_reason = choice.finish_reason.as_ref().and_then(Value::as_str);
+    let refusal = choice
+        .message
+        .refusal
+        .as_ref()
+        .and_then(Value::as_str)
+        .filter(|refusal| !refusal.is_empty());
+    let refusal = match (refusal, finish_reason) {
+        (Some(refusal), _) => refusal,
+        (None, Some("content_filter")) if content.is_empty() => {
+            "response blocked by the provider (content_filter)"
+        }
+        (None, Some("content_filter")) => content,
+        (None, Some("length")) => {
+            return Err(LiteLLMError::Truncated {
+                text: content.to_string(),
+                usage: Box::new(usage.clone()),
+            });
+        }
+        _ => return Ok(()),
+    };
+    Err(LiteLLMError::Refusal {
+        text: refusal.to_string(),
+        usage: Box::new(usage.clone()),
     })
 }
 
