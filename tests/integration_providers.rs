@@ -124,6 +124,54 @@ mod openai_compat_tests {
         assert_eq!(response.content, "ok");
     }
 
+    /// A cut, filtered or refused answer must not look like a complete one.
+    #[tokio::test]
+    async fn chat_completion_errors_on_length_content_filter_and_refusal() {
+        let mut outcomes = Vec::new();
+        for choice in [
+            json!({"finish_reason": "length", "message": {"content": "partial"}}),
+            json!({"finish_reason": "content_filter", "message": {"content": "partial"}}),
+            json!({"finish_reason": "content_filter", "message": {"content": null}}),
+            json!({"finish_reason": "stop", "message": {"content": null, "refusal": "no"}}),
+        ] {
+            let mock_server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/chat/completions"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "choices": [choice],
+                    "usage": {"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3}
+                })))
+                .mount(&mock_server)
+                .await;
+            let cfg = ProviderConfig {
+                base_url: Some(mock_server.uri()),
+                api_key: Some("test-key".to_string()),
+                ..Default::default()
+            };
+            let result =
+                openai_compat::chat(&make_client(), &cfg, simple_chat_request("gpt-4")).await;
+            outcomes.push(match result {
+                Ok(response) => format!("Ok({:?})", response.content),
+                Err(LiteLLMError::Truncated { text, usage }) => {
+                    format!("Truncated({text:?}, {:?})", usage.total_tokens)
+                }
+                Err(LiteLLMError::Refusal { text, usage }) => {
+                    format!("Refusal({text:?}, {:?})", usage.total_tokens)
+                }
+                Err(other) => format!("{other:?}"),
+            });
+        }
+        assert_eq!(
+            outcomes,
+            [
+                r#"Truncated("partial", Some(3))"#,
+                r#"Refusal("partial", Some(3))"#,
+                r#"Refusal("response blocked by the provider (content_filter)", Some(3))"#,
+                r#"Refusal("no", Some(3))"#,
+            ]
+        );
+    }
+
     /// Cached prompt tokens must remain available for cache-aware accounting.
     #[tokio::test]
     async fn openai_transports_preserve_cached_prompt_token_usage() {
@@ -2357,6 +2405,59 @@ mod gemini_chat_tests {
         .await
         .unwrap();
         assert!(resp.tool_calls.is_none());
+    }
+
+    /// A Gemini answer that was cut or blocked part-way must not look complete.
+    #[tokio::test]
+    async fn chat_completion_errors_on_gemini_partial_answers() {
+        let mut outcomes = Vec::new();
+        for (finish_reason, thought) in [
+            ("MAX_TOKENS", false),
+            ("MAX_TOKENS", true),
+            ("SAFETY", false),
+        ] {
+            let mock_server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/models/gemini-2.5-flash:generateContent"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "candidates": [{
+                        "content": { "parts": [{ "text": "partial", "thought": thought }] },
+                        "finishReason": finish_reason
+                    }],
+                    "usageMetadata": { "totalTokenCount": 3 }
+                })))
+                .mount(&mock_server)
+                .await;
+            let cfg = ProviderConfig {
+                base_url: Some(mock_server.uri()),
+                api_key: Some("test-key".to_string()),
+                ..Default::default()
+            };
+            let result = gemini::chat(
+                &make_client(),
+                &cfg,
+                simple_chat_request("gemini-2.5-flash"),
+            )
+            .await;
+            outcomes.push(match result {
+                Ok(response) => format!("Ok({:?})", response.content),
+                Err(LiteLLMError::Truncated { text, usage }) => {
+                    format!("Truncated({text:?}, {:?})", usage.total_tokens)
+                }
+                Err(LiteLLMError::Refusal { text, usage }) => {
+                    format!("Refusal({text:?}, {:?})", usage.total_tokens)
+                }
+                Err(other) => format!("{other:?}"),
+            });
+        }
+        assert_eq!(
+            outcomes,
+            [
+                r#"Truncated("partial", Some(3))"#,
+                r#"Truncated("", Some(3))"#,
+                r#"Refusal("partial", Some(3))"#,
+            ]
+        );
     }
 
     /// Regression: a safety-blocked Gemini chat must surface an error instead of

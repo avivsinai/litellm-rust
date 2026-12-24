@@ -43,7 +43,6 @@ pub async fn chat(client: &Client, cfg: &ProviderConfig, req: ChatRequest) -> Re
     }
 
     let (resp, _headers) = send_json::<Value>(builder).await?;
-    validate_safety(&resp)?;
     let (content, reasoning) = split_text_and_reasoning(&resp);
     let usage = parse_usage(&resp);
     let debug = env::var("LITELLM_GEMINI_DEBUG").ok().as_deref() == Some("1")
@@ -53,6 +52,7 @@ pub async fn chat(client: &Client, cfg: &ProviderConfig, req: ChatRequest) -> Re
             eprintln!("litellm-rust gemini raw response:\n{pretty}");
         }
     }
+    validate_stop_reason(&resp)?;
 
     let tool_calls = extract_gemini_tool_calls(&resp);
     Ok(ChatResponse {
@@ -966,13 +966,12 @@ const BLOCKING_FINISH_REASONS: &[&str] = &[
     "IMAGE_SAFETY",
 ];
 
-/// Surface Gemini prompt- and generation-time safety blocks as errors.
+/// Surface Gemini safety blocks and answers cut at the output limit as errors.
 ///
-/// A blocked prompt returns `promptFeedback.blockReason` with no candidates,
-/// and a blocked generation returns a blocking `finishReason` with no text;
-/// without this check both silently produce empty content. Mirrors
-/// Anthropic's `validate_stop_reason` refusal handling.
-fn validate_safety(resp: &Value) -> Result<()> {
+/// A blocked prompt returns `promptFeedback.blockReason` with no candidates; a
+/// blocked or cut generation returns a `finishReason`, with or without partial
+/// text. Mirrors Anthropic's `validate_stop_reason`.
+fn validate_stop_reason(resp: &Value) -> Result<()> {
     if let Some(reason) = resp
         .pointer("/promptFeedback/blockReason")
         .and_then(Value::as_str)
@@ -982,36 +981,25 @@ fn validate_safety(resp: &Value) -> Result<()> {
             usage: Box::new(parse_usage(resp)),
         });
     }
-    let has_text = resp
-        .pointer("/candidates/0/content/parts")
-        .and_then(Value::as_array)
-        .is_some_and(|parts| {
-            parts.iter().any(|part| {
-                // "thought": true parts are hidden reasoning, never user-visible
-                // text; a thought-only answer with a blocking finishReason is
-                // still a block.
-                part.get("thought").and_then(Value::as_bool) != Some(true)
-                    && part
-                        .get("text")
-                        .and_then(Value::as_str)
-                        .is_some_and(|t| !t.trim().is_empty())
-            })
-        });
-    if has_text {
-        return Ok(());
-    }
-    if let Some(reason) = resp
+    let (text, _) = split_text_and_reasoning(resp);
+    match resp
         .pointer("/candidates/0/finishReason")
         .and_then(Value::as_str)
     {
-        if BLOCKING_FINISH_REASONS.contains(&reason) {
-            return Err(LiteLLMError::Refusal {
-                text: format!("response blocked by Gemini safety filters ({reason})"),
-                usage: Box::new(parse_usage(resp)),
-            });
-        }
+        Some("MAX_TOKENS") => Err(LiteLLMError::Truncated {
+            text,
+            usage: Box::new(parse_usage(resp)),
+        }),
+        Some(reason) if BLOCKING_FINISH_REASONS.contains(&reason) => Err(LiteLLMError::Refusal {
+            text: if text.trim().is_empty() {
+                format!("response blocked by Gemini safety filters ({reason})")
+            } else {
+                text
+            },
+            usage: Box::new(parse_usage(resp)),
+        }),
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 /// Split the first candidate's text parts into visible content and
