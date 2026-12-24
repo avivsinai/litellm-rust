@@ -138,8 +138,19 @@ impl Registry {
         self.models.get(model)
     }
 
+    /// Finds `model` as `"provider/model"` or `"model"`. Most OpenAI and Anthropic
+    /// entries have no prefix; one matches only if it belongs to that provider.
+    fn pricing(&self, model: &str) -> Option<&ModelPricing> {
+        self.get(model).or_else(|| {
+            let (provider, name) = model.split_once('/')?;
+            self.get(name)
+                .filter(|pricing| pricing.provider.as_deref() == Some(provider))
+        })
+    }
+
+    /// Accepts `model` as `"model"` or `"provider/model"`.
     pub fn estimate_cost(&self, model: &str, input_tokens: u32, output_tokens: u32) -> Option<f64> {
-        let pricing = self.models.get(model)?;
+        let pricing = self.pricing(model)?;
         let input = pricing
             .input_cost_per_1k
             .map(|v| v * input_tokens as f64 / 1000.0)?;
@@ -171,22 +182,11 @@ impl Registry {
     /// `input_tokens` must **exclude** any tokens already counted in
     /// `cache_read_tokens` or `cache_creation_tokens`.
     ///
-    /// Providers report prompt tokens in different shapes, and the crate's
-    /// [`Usage`](crate::types::Usage) `prompt_tokens` keeps each provider's
-    /// shape as reported:
-    ///
-    /// - **Anthropic**: `input_tokens` already excludes
-    ///   `cache_read_input_tokens` and `cache_creation_input_tokens`, which
-    ///   are separate fields. Pass these counts directly.
-    /// - **OpenAI-compatible**: `prompt_tokens` (or `input_tokens` on the
-    ///   Responses API) includes cached tokens; `cached_tokens` in the
-    ///   details object is a subset of it, not an additive count.
-    /// - **Gemini**: `promptTokenCount` includes `cachedContentTokenCount`.
-    ///
-    /// For OpenAI-compatible and Gemini usage, subtract the cached count from
-    /// the prompt count before you pass it as `input_tokens`. If you do not,
-    /// the cached tokens are billed twice: once at the input rate and once
-    /// at the cache rate.
+    /// [`Usage::prompt_tokens`](crate::types::Usage::prompt_tokens) is the
+    /// total for every provider, so subtract `cache_read_input_tokens` and
+    /// `cache_creation_input_tokens` from it before you pass it as
+    /// `input_tokens`. If you do not, the cached tokens are billed twice: once
+    /// at the input rate and once at the cache rate.
     pub fn estimate_cost_with_cache(
         &self,
         model: &str,
@@ -195,7 +195,7 @@ impl Registry {
         cache_read_tokens: u32,
         cache_creation_tokens: u32,
     ) -> Option<f64> {
-        let pricing = self.models.get(model)?;
+        let pricing = self.pricing(model)?;
         let input = pricing
             .input_cost_per_1k
             .map(|v| v * input_tokens as f64 / 1000.0)?;
@@ -401,6 +401,33 @@ mod tests {
             .estimate_cost_with_cache("test/cached", 1000, 1000, 0, 0)
             .unwrap();
         assert!((plain - with_zero_cache).abs() < 1e-12);
+    }
+
+    #[test]
+    fn estimate_cost_accepts_the_provider_model_form() {
+        let registry = Registry::from_json_str(
+            r#"{
+                "gpt-test": {
+                    "input_cost_per_token": 0.000001,
+                    "output_cost_per_token": 0.000005,
+                    "litellm_provider": "openai"
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let bare = registry.estimate_cost("gpt-test", 1000, 1000);
+        assert!(bare.is_some());
+        assert_eq!(registry.estimate_cost("openai/gpt-test", 1000, 1000), bare);
+        assert_eq!(
+            registry.estimate_cost_with_cache("openai/gpt-test", 1000, 1000, 0, 0),
+            bare
+        );
+        assert_eq!(
+            registry.estimate_cost("azure/gpt-test", 1000, 1000),
+            None,
+            "the price of another provider is not an estimate"
+        );
     }
 
     #[test]

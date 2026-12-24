@@ -52,7 +52,7 @@ pub async fn chat(client: &Client, cfg: &ProviderConfig, req: ChatRequest) -> Re
             eprintln!("litellm-rust gemini raw response:\n{pretty}");
         }
     }
-    validate_stop_reason(&resp)?;
+    validate_stop_reason(&resp, &content)?;
 
     let tool_calls = extract_gemini_tool_calls(&resp);
     Ok(ChatResponse {
@@ -970,8 +970,8 @@ const BLOCKING_FINISH_REASONS: &[&str] = &[
 ///
 /// A blocked prompt returns `promptFeedback.blockReason` with no candidates; a
 /// blocked or cut generation returns a `finishReason`, with or without partial
-/// text. Mirrors Anthropic's `validate_stop_reason`.
-fn validate_stop_reason(resp: &Value) -> Result<()> {
+/// text. `text` is the answer so far: a stream event holds only its own part.
+pub(crate) fn validate_stop_reason(resp: &Value, text: &str) -> Result<()> {
     if let Some(reason) = resp
         .pointer("/promptFeedback/blockReason")
         .and_then(Value::as_str)
@@ -981,20 +981,19 @@ fn validate_stop_reason(resp: &Value) -> Result<()> {
             usage: Box::new(parse_usage(resp)),
         });
     }
-    let (text, _) = split_text_and_reasoning(resp);
     match resp
         .pointer("/candidates/0/finishReason")
         .and_then(Value::as_str)
     {
         Some("MAX_TOKENS") => Err(LiteLLMError::Truncated {
-            text,
+            text: text.to_string(),
             usage: Box::new(parse_usage(resp)),
         }),
         Some(reason) if BLOCKING_FINISH_REASONS.contains(&reason) => Err(LiteLLMError::Refusal {
             text: if text.trim().is_empty() {
                 format!("response blocked by Gemini safety filters ({reason})")
             } else {
-                text
+                text.to_string()
             },
             usage: Box::new(parse_usage(resp)),
         }),
@@ -1032,7 +1031,7 @@ pub(crate) fn parse_usage(resp: &Value) -> Usage {
             completion_tokens: meta.get("candidatesTokenCount").and_then(|v| v.as_u64()),
             thoughts_tokens: meta.get("thoughtsTokenCount").and_then(|v| v.as_u64()),
             total_tokens: meta.get("totalTokenCount").and_then(|v| v.as_u64()),
-            cost_usd: None,
+            cache_read_input_tokens: meta.get("cachedContentTokenCount").and_then(Value::as_u64),
             ..Default::default()
         };
     }

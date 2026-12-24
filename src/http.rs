@@ -45,19 +45,11 @@ impl RetryConfig {
         let clamped_ms = backoff_ms.min(self.max_backoff_ms as f64) as u64;
         Duration::from_millis(clamped_ms)
     }
+}
 
-    /// Wait as long as `retry-after` asks, but at most `max_backoff_ms`. Without
-    /// the header, or with its HTTP-date form, use the exponential backoff.
-    fn retry_delay(&self, attempt: u32, headers: &HeaderMap) -> Duration {
-        headers
-            .get(RETRY_AFTER)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.trim().parse().ok())
-            .map_or_else(
-                || self.backoff_duration(attempt),
-                |secs| Duration::from_secs(secs).min(Duration::from_millis(self.max_backoff_ms)),
-            )
-    }
+/// The `retry-after` header in seconds. Its HTTP-date form is ignored.
+fn retry_after_secs(headers: &HeaderMap) -> Option<u64> {
+    headers.get(RETRY_AFTER)?.to_str().ok()?.trim().parse().ok()
 }
 
 /// Determines if a status code is retryable. 529 is Anthropic's "overloaded".
@@ -120,7 +112,10 @@ pub async fn send_json_once<T: serde::de::DeserializeOwned>(
 ///
 /// The closure should build and return a fresh RequestBuilder for each attempt.
 ///
-/// Retries 408, 429, 502, 503, 504 and 529 answers. After a send error, a request
+/// Retries 408, 429, 502, 503, 504 and 529 answers after the `retry-after` seconds
+/// or the exponential backoff. If `retry-after` is longer than `max_backoff_ms`,
+/// a safe method (such as a video status GET) waits `max_backoff_ms`, and any
+/// other request returns the error at once. After a send error, a request
 /// that is not a safe method (such as a paid POST) is sent again only if the
 /// connection was never made. Client timeouts are never retried.
 pub async fn with_retry<T, F, Fut>(
@@ -151,9 +146,21 @@ where
 
                 let text = response.text().await.map_err(LiteLLMError::from)?;
 
-                // Check if this is a retryable error
-                if is_retryable_status(status) && attempt < retry_config.max_retries {
-                    sleep(retry_config.retry_delay(attempt, &headers)).await;
+                let retry_after = retry_after_secs(&headers);
+                let max_delay = Duration::from_millis(retry_config.max_backoff_ms);
+                let mut delay = retry_after.map_or_else(
+                    || retry_config.backoff_duration(attempt),
+                    Duration::from_secs,
+                );
+                if is_safe {
+                    // Giving up on a status poll would lose the paid job behind it.
+                    delay = delay.min(max_delay);
+                }
+                if is_retryable_status(status)
+                    && attempt < retry_config.max_retries
+                    && delay <= max_delay
+                {
+                    sleep(delay).await;
                     last_error = Some(LiteLLMError::http(format!(
                         "http {}: {}",
                         status.as_u16(),
@@ -162,10 +169,11 @@ where
                     continue;
                 }
 
-                // Non-retryable error or max retries exceeded
                 let trimmed = text.lines().take(20).collect::<Vec<_>>().join("\n");
+                let wait =
+                    retry_after.map_or_else(String::new, |s| format!(" (retry-after {s} s)"));
                 return Err(LiteLLMError::http(format!(
-                    "http {}: {}",
+                    "http {}{wait}: {}",
                     status.as_u16(),
                     trimmed
                 )));
@@ -303,17 +311,21 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn with_retry_waits_for_retry_after_up_to_max_backoff() {
+    async fn with_retry_waits_for_retry_after_or_fails_at_once_above_max_backoff() {
         // Without this the pool's idle timer would also move the paused clock.
         let client = reqwest::Client::builder()
             .pool_idle_timeout(None)
             .build()
             .unwrap();
-        for (status, retry_after, expected_secs) in
-            [(429, "0", 0), (503, "5", 5), (429, "3600", 30)]
-        {
+        for (method, status, retry_after, expected_secs, retried) in [
+            ("POST", 429, "0", 0, true),
+            ("POST", 503, "30", 30, true),
+            ("POST", 429, "3600", 0, false),
+            // A video status poll must not lose the paid job.
+            ("GET", 429, "3600", 30, true),
+        ] {
             let server = wiremock::MockServer::start().await;
-            wiremock::Mock::given(wiremock::matchers::method("POST"))
+            wiremock::Mock::given(wiremock::matchers::method(method))
                 .respond_with(
                     wiremock::ResponseTemplate::new(status)
                         .insert_header("retry-after", retry_after),
@@ -321,7 +333,7 @@ mod tests {
                 .up_to_n_times(1)
                 .mount(&server)
                 .await;
-            wiremock::Mock::given(wiremock::matchers::method("POST"))
+            wiremock::Mock::given(wiremock::matchers::method(method))
                 .respond_with(
                     wiremock::ResponseTemplate::new(200)
                         .set_body_json(serde_json::json!({"value": "ok"})),
@@ -330,14 +342,24 @@ mod tests {
                 .await;
 
             let started = tokio::time::Instant::now();
-            send_json::<TestPayload>(client.post(server.uri()))
-                .await
-                .unwrap();
+            let result =
+                send_json::<TestPayload>(client.request(method.parse().unwrap(), server.uri()))
+                    .await;
             assert_eq!(
                 started.elapsed().as_secs(),
                 expected_secs,
-                "wait after a {status} with retry-after: {retry_after}"
+                "wait after a {status} to a {method} with retry-after: {retry_after}"
             );
+            match result {
+                Ok(_) => assert!(retried),
+                Err(err) => {
+                    assert!(!retried, "{err}");
+                    assert_eq!(
+                        err.to_string(),
+                        "http error: http 429 (retry-after 3600 s): "
+                    );
+                }
+            }
         }
     }
 
