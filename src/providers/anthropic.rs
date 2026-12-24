@@ -13,6 +13,9 @@ use reqwest::Client;
 use serde_json::Value;
 
 const DEFAULT_VERSION: &str = "2023-06-01";
+/// Used when the caller and the model registry give no limit. Anthropic rejects
+/// a value above the model's limit, so this stays below that of current models.
+const FALLBACK_MAX_TOKENS: u32 = 32_000;
 
 pub async fn chat(client: &Client, cfg: &ProviderConfig, req: ChatRequest) -> Result<ChatResponse> {
     let base = cfg
@@ -42,9 +45,10 @@ pub async fn chat(client: &Client, cfg: &ProviderConfig, req: ChatRequest) -> Re
     }
 
     let (parsed, _headers) = send_json::<Value>(builder).await?;
-    validate_stop_reason(&parsed)?;
     let (content, reasoning) = extract_text_and_reasoning(&parsed);
     let usage = parse_usage(&parsed);
+    let stop_reason = parsed.get("stop_reason").and_then(Value::as_str);
+    validate_stop_reason(stop_reason, &content, &usage)?;
 
     let tool_calls = extract_anthropic_tool_calls(&parsed);
     Ok(ChatResponse {
@@ -152,7 +156,7 @@ fn build_anthropic_body(
         "max_tokens": req
             .max_tokens
             .or(req.max_completion_tokens)
-            .unwrap_or(1024),
+            .unwrap_or(FALLBACK_MAX_TOKENS),
     });
 
     if stream {
@@ -354,25 +358,25 @@ fn extract_text_and_reasoning(resp: &Value) -> (String, Option<Reasoning>) {
     )
 }
 
-fn extract_text(resp: &Value) -> String {
-    extract_text_and_reasoning(resp).0
-}
-
-fn validate_stop_reason(resp: &Value) -> Result<()> {
-    match resp.get("stop_reason").and_then(|v| v.as_str()) {
+pub(crate) fn validate_stop_reason(
+    stop_reason: Option<&str>,
+    text: &str,
+    usage: &Usage,
+) -> Result<()> {
+    match stop_reason {
         Some("refusal") => Err(LiteLLMError::Refusal {
-            text: extract_text(resp),
-            usage: Box::new(parse_usage(resp)),
+            text: text.to_string(),
+            usage: Box::new(usage.clone()),
         }),
-        Some("max_tokens") => Err(LiteLLMError::Truncated {
-            text: extract_text(resp),
-            usage: Box::new(parse_usage(resp)),
+        Some("max_tokens" | "model_context_window_exceeded") => Err(LiteLLMError::Truncated {
+            text: text.to_string(),
+            usage: Box::new(usage.clone()),
         }),
         _ => Ok(()),
     }
 }
 
-fn parse_usage(resp: &Value) -> Usage {
+pub(crate) fn parse_usage(resp: &Value) -> Usage {
     let usage = resp.get("usage").and_then(|v| v.as_object());
     if let Some(u) = usage {
         let input = u.get("input_tokens").and_then(Value::as_u64);

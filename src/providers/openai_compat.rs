@@ -444,22 +444,7 @@ pub async fn responses_chat(
         .filter(|part| part.get("type").and_then(Value::as_str) == Some("output_text"))
         .filter_map(|part| part.get("text").and_then(Value::as_str))
         .collect::<String>();
-    let usage = raw
-        .get("usage")
-        .map(|usage| Usage {
-            prompt_tokens: usage.get("input_tokens").and_then(Value::as_u64),
-            completion_tokens: usage.get("output_tokens").and_then(Value::as_u64),
-            thoughts_tokens: usage
-                .pointer("/output_tokens_details/reasoning_tokens")
-                .and_then(Value::as_u64),
-            cache_read_input_tokens: usage
-                .pointer("/input_tokens_details/cached_tokens")
-                .and_then(Value::as_u64),
-            total_tokens: usage.get("total_tokens").and_then(Value::as_u64),
-            cost_usd: usage.get("cost").and_then(Value::as_f64),
-            ..Default::default()
-        })
-        .unwrap_or_default();
+    let usage = parse_responses_usage(&raw).unwrap_or_default();
     let refusal = raw
         .get("output")
         .and_then(Value::as_array)
@@ -531,6 +516,24 @@ pub async fn responses_chat(
     })
 }
 
+pub(crate) fn parse_responses_usage(resp: &Value) -> Option<Usage> {
+    resp.get("usage")
+        .filter(|usage| usage.is_object())
+        .map(|usage| Usage {
+            prompt_tokens: usage.get("input_tokens").and_then(Value::as_u64),
+            completion_tokens: usage.get("output_tokens").and_then(Value::as_u64),
+            thoughts_tokens: usage
+                .pointer("/output_tokens_details/reasoning_tokens")
+                .and_then(Value::as_u64),
+            cache_read_input_tokens: usage
+                .pointer("/input_tokens_details/cached_tokens")
+                .and_then(Value::as_u64),
+            total_tokens: usage.get("total_tokens").and_then(Value::as_u64),
+            cost_usd: usage.get("cost").and_then(Value::as_f64),
+            ..Default::default()
+        })
+}
+
 pub async fn responses_chat_stream(
     client: &Client,
     cfg: &ProviderConfig,
@@ -599,7 +602,12 @@ pub async fn chat(client: &Client, cfg: &ProviderConfig, req: ChatRequest) -> Re
         usage.cost_usd = header_cost;
     }
     if let Some(choice) = parsed.choices.first() {
-        validate_stop_reason(choice, &content, &usage)?;
+        validate_stop_reason(
+            choice.finish_reason.as_ref().and_then(Value::as_str),
+            choice.message.refusal.as_ref().and_then(Value::as_str),
+            &content,
+            &usage,
+        )?;
     }
 
     Ok(ChatResponse {
@@ -613,15 +621,13 @@ pub async fn chat(client: &Client, cfg: &ProviderConfig, req: ChatRequest) -> Re
     })
 }
 
-fn validate_stop_reason(choice: &OpenAIChoice, content: &str, usage: &Usage) -> Result<()> {
-    let finish_reason = choice.finish_reason.as_ref().and_then(Value::as_str);
-    let refusal = choice
-        .message
-        .refusal
-        .as_ref()
-        .and_then(Value::as_str)
-        .filter(|refusal| !refusal.is_empty());
-    let refusal = match (refusal, finish_reason) {
+pub(crate) fn validate_stop_reason(
+    finish_reason: Option<&str>,
+    refusal: Option<&str>,
+    content: &str,
+    usage: &Usage,
+) -> Result<()> {
+    let refusal = match (refusal.filter(|r| !r.is_empty()), finish_reason) {
         (Some(refusal), _) => refusal,
         (None, Some("content_filter")) if content.is_empty() => {
             "response blocked by the provider (content_filter)"

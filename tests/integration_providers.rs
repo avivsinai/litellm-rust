@@ -1677,7 +1677,7 @@ mod anthropic_tests {
             .and(body_json(json!({
                 "model": "claude-sonnet-4.5",
                 "messages": [{ "role": "user", "content": [{ "type": "text", "text": "Return JSON" }] }],
-                "max_tokens": 1024,
+                "max_tokens": 32000,
                 "output_config": {
                     "format": {
                         "type": "json_schema",
@@ -1892,7 +1892,7 @@ mod anthropic_tests {
             .and(body_json(json!({
                 "model": "claude-sonnet-5",
                 "messages": [{ "role": "user", "content": [{ "type": "text", "text": "Hello" }] }],
-                "max_tokens": 1024,
+                "max_tokens": 32000,
                 "thinking": { "type": "adaptive" }
             })))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -1930,7 +1930,7 @@ mod anthropic_tests {
             .and(body_json(json!({
                 "model": "claude-sonnet-5",
                 "messages": [{ "role": "user", "content": [{ "type": "text", "text": "Return JSON" }] }],
-                "max_tokens": 1024,
+                "max_tokens": 32000,
                 "output_config": {
                     "format": {
                         "type": "json_schema",
@@ -2000,7 +2000,7 @@ mod anthropic_tests {
                         "cache_control": { "type": "ephemeral" }
                     }]
                 }],
-                "max_tokens": 1024
+                "max_tokens": 32000
             })))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "id": "msg_cache",
@@ -3350,5 +3350,108 @@ mod gemini_stream_embedding_thinking_tests {
                 Some("Plan.".to_string())
             );
         }
+    }
+}
+
+// =============================================================================
+// LiteLLM client defaults
+// =============================================================================
+
+mod client_default_tests {
+    use super::*;
+    use futures_util::StreamExt;
+    use litellm_rust::config::ProviderKind;
+    use litellm_rust::LiteLLM;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    fn client(provider: &str, kind: ProviderKind, base_url: String) -> LiteLLM {
+        LiteLLM::new().unwrap().with_provider(
+            provider,
+            ProviderConfig::default()
+                .with_kind(kind)
+                .with_base_url(base_url)
+                .with_api_key("test-key"),
+        )
+    }
+
+    async fn advance_clock(secs: u64) {
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(secs)).await;
+        tokio::time::resume();
+    }
+
+    /// The default client used to end every call after 60 s in total, also a
+    /// stream that still delivered tokens.
+    #[tokio::test]
+    async fn default_client_limits_the_idle_time_and_not_the_total_time() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let client = client("openai", ProviderKind::OpenAICompatible, base_url);
+
+        let (stream, mut server) = tokio::join!(
+            client.stream_completion(simple_chat_request("openai/gpt-4o")),
+            async {
+                let (mut server, _) = listener.accept().await.unwrap();
+                let _ = server.read(&mut [0_u8; 4096]).await.unwrap();
+                server
+                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"one\"}}]}\n\n")
+                    .await
+                    .unwrap();
+                server
+            }
+        );
+        let mut stream = stream.unwrap();
+        assert_eq!(stream.next().await.unwrap().unwrap().content, "one");
+
+        advance_clock(61).await;
+        server
+            .write_all(b"data: {\"choices\":[{\"delta\":{\"content\":\"two\"}}]}\n\n")
+            .await
+            .unwrap();
+        let chunk = stream.next().await.unwrap();
+        assert!(
+            matches!(&chunk, Ok(chunk) if chunk.content == "two"),
+            "a stream that makes progress must survive 60 s, got {chunk:?}"
+        );
+
+        let (chunk, ()) = tokio::join!(stream.next(), advance_clock(601));
+        assert!(
+            matches!(&chunk, Some(Err(_))),
+            "a silent server must time out, got {chunk:?}"
+        );
+    }
+
+    /// The crate used to send `max_tokens: 1024` and then fail the call with
+    /// `Truncated` when the answer reached it.
+    #[tokio::test]
+    async fn anthropic_default_max_tokens_is_the_model_limit() {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "content": [{ "type": "text", "text": "ok" }]
+            })))
+            .mount(&mock_server)
+            .await;
+        let client = client("anthropic", ProviderKind::Anthropic, mock_server.uri());
+        let model_limit = client.registry().models["claude-opus-4-8"].max_output_tokens;
+
+        for model in ["anthropic/claude-opus-4-8", "anthropic/not-in-registry"] {
+            client.completion(simple_chat_request(model)).await.unwrap();
+        }
+
+        let sent: Vec<Value> = mock_server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.body_json::<Value>().unwrap()["max_tokens"].clone())
+            .collect();
+        assert_eq!(
+            sent,
+            [json!(model_limit.unwrap()), json!(32_000)],
+            "max_tokens for a known and an unknown model"
+        );
     }
 }

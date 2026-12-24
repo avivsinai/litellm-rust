@@ -20,7 +20,7 @@ Minimal Rust SDK port of [LiteLLM](https://github.com/BerriAI/litellm) (library 
 - **Image generation** (OpenAI DALL-E / GPT Image)
 - **Video generation** (Gemini Veo, OpenAI Sora)
 - **Model routing** with `provider/model` format
-- **Automatic retry** with exponential backoff or the provider's `retry-after`; a POST is not re-sent once its connection was made and then failed
+- **Automatic retry** with exponential backoff or the provider's `retry-after` (a `retry-after` above 30 s fails at once); a POST is not re-sent once its connection was made and then failed
 - **Cost tracking** via response headers
 - **Embedded model registry** with pricing and context window data
 - **Daily model registry refreshes** from LiteLLM's canonical catalog
@@ -190,7 +190,9 @@ The MSRV is **Rust 1.88**. This is verified in CI.
 - xAI uses OpenAI-compatible endpoints. Configure provider `xai` with base URL `https://api.x.ai/v1` and `XAI_API_KEY`.
 - Z.AI uses OpenAI-compatible endpoints. The built-in `zai` route uses `https://api.z.ai/api/paas/v4` and `ZAI_API_KEY`.
 - Model IDs are passed through to providers rather than allow-listed. The embedded registry is used for pricing and context metadata and is refreshed daily by an automated pull request that merges itself once validation CI passes; failed refreshes surface as a GitHub issue and retry the next day.
-- A non-streaming chat answer that hits the output limit returns `LiteLLMError::Truncated`, and a filtered or refused answer returns `LiteLLMError::Refusal`. Both carry the partial (or refusal) text and the usage.
+- A chat answer that hits the output limit returns `LiteLLMError::Truncated`, and a filtered or refused answer returns `LiteLLMError::Refusal`. Both carry the partial (or refusal) text and the usage. A stream yields its chunks first and then ends with the same error. A provider error in the middle of a stream, or a stream that closes before the provider finished, ends with `LiteLLMError::Http`.
+- The default HTTP client gives up after 10 s without a connection or 600 s without data. It has no limit on the total time. A non-streaming answer sends no data until it is complete, so stream long answers, or set your own limits with `LiteLLM::with_client`.
+- Anthropic requires `max_tokens`. If a request has no limit, the client sends the model's `max_output_tokens` from the embedded registry, or 32,000 for a model that is not in it.
 - This crate intentionally excludes LiteLLM proxy/server features.
 
 ## Contributing

@@ -9,6 +9,12 @@ use crate::types::{
     ImageResponse, VideoRequest, VideoResponse,
 };
 use reqwest::Client;
+use std::time::Duration;
+
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// The longest time without a byte from the server. A non-streaming answer sends
+/// nothing until it is complete, so this is also its limit.
+const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(600);
 
 #[derive(Debug, Clone)]
 pub struct LiteLLM {
@@ -18,12 +24,16 @@ pub struct LiteLLM {
 }
 
 impl LiteLLM {
+    /// The default HTTP client gives up after 10 s without a connection or 600 s
+    /// without data, and has no limit on the total time of a call or stream. Use
+    /// [`with_client`](Self::with_client) for other limits.
     pub fn new() -> Result<Self> {
         let registry = Registry::load_embedded()?;
         Ok(Self {
             config: Config::default(),
             client: Client::builder()
-                .timeout(std::time::Duration::from_secs(60))
+                .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
+                .read_timeout(DEFAULT_READ_TIMEOUT)
                 .build()
                 .map_err(LiteLLMError::from)?,
             registry,
@@ -50,14 +60,12 @@ impl LiteLLM {
     }
 
     pub async fn completion(&self, mut req: ChatRequest) -> Result<ChatResponse> {
-        let resolved = resolve_model(&req.model, &self.config)?;
-        req.model = resolved.model.clone();
+        let resolved = self.resolve_chat(&mut req)?;
         dispatch_chat(&self.client, resolved, req).await
     }
 
     pub async fn stream_completion(&self, mut req: ChatRequest) -> Result<ChatStream> {
-        let resolved = resolve_model(&req.model, &self.config)?;
-        req.model = resolved.model.clone();
+        let resolved = self.resolve_chat(&mut req)?;
         match resolved.config.kind {
             ProviderKind::OpenAICompatible => {
                 openai_compat::chat_stream(&self.client, &resolved.config, req).await
@@ -70,6 +78,22 @@ impl LiteLLM {
             }
             ProviderKind::Gemini => gemini::chat_stream(&self.client, &resolved.config, req).await,
         }
+    }
+
+    /// Resolves the model. Anthropic requires `max_tokens`, so a request without a
+    /// limit gets the model's published one.
+    fn resolve_chat(&self, req: &mut ChatRequest) -> Result<ResolvedModel> {
+        let resolved = resolve_model(&req.model, &self.config)?;
+        req.model = resolved.model.clone();
+        if resolved.config.kind == ProviderKind::Anthropic
+            && req.max_tokens.or(req.max_completion_tokens).is_none()
+        {
+            req.max_tokens = self
+                .registry
+                .get(&req.model)
+                .and_then(|model| model.max_output_tokens);
+        }
+        Ok(resolved)
     }
 
     pub async fn embedding(&self, mut req: EmbeddingRequest) -> Result<EmbeddingResponse> {
@@ -143,6 +167,7 @@ impl LiteLLM {
         }
     }
 
+    /// Accepts `model` as `"model"` or `"provider/model"`.
     pub fn estimate_cost(&self, model: &str, input_tokens: u32, output_tokens: u32) -> Option<f64> {
         self.registry
             .estimate_cost(model, input_tokens, output_tokens)
@@ -150,9 +175,8 @@ impl LiteLLM {
 
     /// See [`Registry::estimate_cost_with_cache`] for the token-accounting
     /// contract: `input_tokens` must exclude `cache_read_tokens` and
-    /// `cache_creation_tokens`. Anthropic's `input_tokens` already does this.
-    /// OpenAI-compatible and Gemini prompt counts include cached tokens, so
-    /// subtract the cached count first.
+    /// `cache_creation_tokens`. `Usage::prompt_tokens` includes both, so subtract
+    /// them first.
     pub fn estimate_cost_with_cache(
         &self,
         model: &str,

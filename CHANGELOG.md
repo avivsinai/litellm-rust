@@ -13,13 +13,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   safety stop with partial text return `LiteLLMError::Refusal`. The error carries the partial (or
   refusal) text and the usage, but not `tool_calls`, `reasoning` or `response_id`. Anthropic and the
   Responses transport already did this.
+- **Breaking:** chat streams end with an error where they used to end normally:
+  - A cut answer ends with `LiteLLMError::Truncated`, and a filtered or refused one with
+    `LiteLLMError::Refusal`, after the chunks (OpenAI-compatible, Anthropic, Gemini). The error
+    carries the whole text and the usage.
+  - A provider error in the middle of a stream ends with `LiteLLMError::Http` (OpenAI-compatible,
+    Anthropic, Gemini).
+  - A stream that closes before the provider's final event ends with `LiteLLMError::Http` (all
+    transports). OpenAI-compatible streams are complete at `[DONE]` or after a `finish_reason`.
+- **Breaking:** Anthropic streams report `usage` once, on the `message_delta` chunk, with the totals of
+  the message. `prompt_tokens` was missing and now includes cached tokens. `total_tokens` held only the
+  output tokens and is now `None`, as in non-streaming chat.
+- **Breaking:** an Anthropic request without `max_tokens` or `max_completion_tokens` sends the model's
+  `max_output_tokens` from the registry, or 32,000 for an unknown model or a direct
+  `providers::anthropic` call. It used to send 1,024 and then fail longer answers with `Truncated`.
+  Longer answers cost more.
+- **Breaking:** `LiteLLM::new()` has no total time limit any more. The old limit of 60 s also cut
+  streams that still delivered text. The client now gives up after 10 s without a connection or 600 s
+  without data; use `with_client` for other limits.
+- **Breaking:** an Anthropic answer that stops with `model_context_window_exceeded` returns `Truncated`
+  instead of `Ok`.
 
 ### Fixed
 - Do not send a POST again when the connection drops after it was made: the provider may have run
   and billed the request. One dropped call used to send up to 4. Refused connections and GET polls
   are still retried.
-- Wait for the seconds in `retry-after` before a retry, up to the maximum backoff (30 s by default).
+- Wait for the seconds in `retry-after` before a retry. If they are more than the maximum backoff
+  (30 s by default), return the error at once, with the `retry-after` value in the message.
 - Retry HTTP 529 (Anthropic overloaded).
+- `estimate_cost` and `estimate_cost_with_cache` accept `provider/model`, the form that `completion`
+  needs. `openai/gpt-4o` and `anthropic/claude-sonnet-4-5` used to return `None`.
+- Report cached prompt tokens in `cache_read_input_tokens` for Gemini and for OpenAI-compatible and
+  Responses streams, and reasoning tokens for OpenAI-compatible streams.
+- Correct the `estimate_cost_with_cache` docs: `Usage::prompt_tokens` includes cached tokens for
+  Anthropic too, so subtract them there as well.
 - `scripts/release.sh` keeps the older changelog sections. Releases since 0.5.2 dropped them;
   the sections for 0.1.0 to 0.5.9 are restored.
 
