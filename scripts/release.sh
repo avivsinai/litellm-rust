@@ -215,7 +215,7 @@ if not unreleased_body.strip() and not allow_empty:
     raise SystemExit("error: CHANGELOG.md Unreleased section is empty; add release notes first or pass --allow-empty")
 
 release_header = f"\n\n## [{version}] - {release_date}\n"
-new_text = text[:start] + marker + release_header + unreleased_body.lstrip("\n")
+new_text = text[:start] + marker + release_header + rest.lstrip("\n")
 path.write_text(new_text)
 print("prepared CHANGELOG.md")
 PY
