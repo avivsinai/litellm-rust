@@ -39,7 +39,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and billed the request. One dropped call used to send up to 4. Refused connections and GET polls
   are still retried.
 - Wait for the seconds in `retry-after` before a retry. If they are more than the maximum backoff
-  (30 s by default), return the error at once, with the `retry-after` value in the message.
+  (30 s by default), return the error at once, with the `retry-after` value in the message. A GET,
+  such as a video status poll, waits the maximum backoff instead.
 - Retry HTTP 529 (Anthropic overloaded).
 - `estimate_cost` and `estimate_cost_with_cache` accept `provider/model`, the form that `completion`
   needs. `openai/gpt-4o` and `anthropic/claude-sonnet-4-5` used to return `None`.

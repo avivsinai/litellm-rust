@@ -114,7 +114,8 @@ pub async fn send_json_once<T: serde::de::DeserializeOwned>(
 ///
 /// Retries 408, 429, 502, 503, 504 and 529 answers after the `retry-after` seconds
 /// or the exponential backoff. If `retry-after` is longer than `max_backoff_ms`,
-/// the error returns at once. After a send error, a request
+/// a safe method (such as a video status GET) waits `max_backoff_ms`, and any
+/// other request returns the error at once. After a send error, a request
 /// that is not a safe method (such as a paid POST) is sent again only if the
 /// connection was never made. Client timeouts are never retried.
 pub async fn with_retry<T, F, Fut>(
@@ -146,13 +147,18 @@ where
                 let text = response.text().await.map_err(LiteLLMError::from)?;
 
                 let retry_after = retry_after_secs(&headers);
-                let delay = retry_after.map_or_else(
+                let max_delay = Duration::from_millis(retry_config.max_backoff_ms);
+                let mut delay = retry_after.map_or_else(
                     || retry_config.backoff_duration(attempt),
                     Duration::from_secs,
                 );
+                if is_safe {
+                    // Giving up on a status poll would lose the paid job behind it.
+                    delay = delay.min(max_delay);
+                }
                 if is_retryable_status(status)
                     && attempt < retry_config.max_retries
-                    && delay <= Duration::from_millis(retry_config.max_backoff_ms)
+                    && delay <= max_delay
                 {
                     sleep(delay).await;
                     last_error = Some(LiteLLMError::http(format!(
@@ -311,13 +317,15 @@ mod tests {
             .pool_idle_timeout(None)
             .build()
             .unwrap();
-        for (status, retry_after, expected_secs, retried) in [
-            (429, "0", 0, true),
-            (503, "30", 30, true),
-            (429, "3600", 0, false),
+        for (method, status, retry_after, expected_secs, retried) in [
+            ("POST", 429, "0", 0, true),
+            ("POST", 503, "30", 30, true),
+            ("POST", 429, "3600", 0, false),
+            // A video status poll must not lose the paid job.
+            ("GET", 429, "3600", 30, true),
         ] {
             let server = wiremock::MockServer::start().await;
-            wiremock::Mock::given(wiremock::matchers::method("POST"))
+            wiremock::Mock::given(wiremock::matchers::method(method))
                 .respond_with(
                     wiremock::ResponseTemplate::new(status)
                         .insert_header("retry-after", retry_after),
@@ -325,7 +333,7 @@ mod tests {
                 .up_to_n_times(1)
                 .mount(&server)
                 .await;
-            wiremock::Mock::given(wiremock::matchers::method("POST"))
+            wiremock::Mock::given(wiremock::matchers::method(method))
                 .respond_with(
                     wiremock::ResponseTemplate::new(200)
                         .set_body_json(serde_json::json!({"value": "ok"})),
@@ -334,11 +342,13 @@ mod tests {
                 .await;
 
             let started = tokio::time::Instant::now();
-            let result = send_json::<TestPayload>(client.post(server.uri())).await;
+            let result =
+                send_json::<TestPayload>(client.request(method.parse().unwrap(), server.uri()))
+                    .await;
             assert_eq!(
                 started.elapsed().as_secs(),
                 expected_secs,
-                "wait after a {status} with retry-after: {retry_after}"
+                "wait after a {status} to a {method} with retry-after: {retry_after}"
             );
             match result {
                 Ok(_) => assert!(retried),
