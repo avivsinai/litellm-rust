@@ -53,6 +53,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Responses streams, and reasoning tokens for OpenAI-compatible streams.
 - Correct the `estimate_cost_with_cache` docs: `Usage::prompt_tokens` includes cached tokens for
   Anthropic too, so subtract them there as well.
+- Send `extra_headers` on the status poll and the content download of an OpenAI video job. Only the
+  request that created the job had them.
 - `scripts/release.sh` keeps the older changelog sections. Releases since 0.5.2 dropped them;
   the sections for 0.1.0 to 0.5.9 are restored.
 

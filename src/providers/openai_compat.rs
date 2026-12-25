@@ -1,7 +1,7 @@
-use crate::config::ProviderConfig;
+use crate::config::{ProviderConfig, ProviderKind};
 use crate::error::{LiteLLMError, Result};
 use crate::http::send_json;
-use crate::providers::{merge_extra_body, resolve_api_key};
+use crate::providers::{merge_extra_body, open_stream, request};
 use crate::stream::{parse_responses_sse_stream, parse_sse_stream, ChatStream};
 use crate::types::{
     ChatRequest, ChatResponse, EmbeddingRequest, EmbeddingResponse, ImageData, ImageRequest,
@@ -9,7 +9,7 @@ use crate::types::{
 };
 use base64::{engine::general_purpose, Engine as _};
 use reqwest::multipart::Form;
-use reqwest::Client;
+use reqwest::{Client, Method};
 use serde::Deserialize;
 use serde_json::Value;
 use std::time::Duration;
@@ -413,22 +413,15 @@ pub async fn responses_chat(
     cfg: &ProviderConfig,
     req: ChatRequest,
 ) -> Result<ChatResponse> {
-    let base = cfg
-        .base_url
-        .clone()
-        .ok_or_else(|| LiteLLMError::Config("base_url required".into()))?;
-    let key = resolve_api_key(cfg)?;
+    let builder = request(
+        client,
+        cfg,
+        ProviderKind::OpenAIResponses,
+        Method::POST,
+        "responses",
+    )?;
     let body = build_responses_body(&req, false)?;
-    let mut builder = client
-        .post(format!("{}/responses", base.trim_end_matches('/')))
-        .json(&body);
-    if let Some(key) = key {
-        builder = builder.bearer_auth(key);
-    }
-    for (k, v) in &cfg.extra_headers {
-        builder = builder.header(k, v);
-    }
-    let (raw, headers) = send_json::<Value>(builder).await?;
+    let (raw, headers) = send_json::<Value>(builder.json(&body)).await?;
     let content = raw
         .get("output")
         .and_then(Value::as_array)
@@ -539,52 +532,30 @@ pub async fn responses_chat_stream(
     cfg: &ProviderConfig,
     req: ChatRequest,
 ) -> Result<ChatStream> {
-    let base = cfg
-        .base_url
-        .clone()
-        .ok_or_else(|| LiteLLMError::Config("base_url required".into()))?;
-    let key = resolve_api_key(cfg)?;
+    let builder = request(
+        client,
+        cfg,
+        ProviderKind::OpenAIResponses,
+        Method::POST,
+        "responses",
+    )?;
     let body = build_responses_body(&req, true)?;
-    let mut builder = client
-        .post(format!("{}/responses", base.trim_end_matches('/')))
-        .json(&body);
-    if let Some(key) = key {
-        builder = builder.bearer_auth(key);
-    }
-    for (k, v) in &cfg.extra_headers {
-        builder = builder.header(k, v);
-    }
-    let resp = builder.send().await.map_err(LiteLLMError::from)?;
-    let status = resp.status();
-    if !status.is_success() {
-        return Err(LiteLLMError::http(format!(
-            "http {}: {}",
-            status.as_u16(),
-            resp.text().await.map_err(LiteLLMError::from)?
-        )));
-    }
+    let resp = open_stream(builder.json(&body)).await?;
     Ok(parse_responses_sse_stream(resp.bytes_stream()))
 }
 
 pub async fn chat(client: &Client, cfg: &ProviderConfig, req: ChatRequest) -> Result<ChatResponse> {
-    let base = cfg
-        .base_url
-        .clone()
-        .ok_or_else(|| LiteLLMError::Config("base_url required".into()))?;
-    let url = format!("{}/chat/completions", base.trim_end_matches('/'));
-    let key = resolve_api_key(cfg)?;
+    let builder = request(
+        client,
+        cfg,
+        ProviderKind::OpenAICompatible,
+        Method::POST,
+        "chat/completions",
+    )?;
 
     let body = build_chat_body(&req, false)?;
 
-    let mut builder = client.post(url).json(&body);
-    if let Some(key) = key {
-        builder = builder.bearer_auth(key);
-    }
-    for (k, v) in &cfg.extra_headers {
-        builder = builder.header(k, v);
-    }
-
-    let (parsed, headers) = send_json::<OpenAIChatResponse>(builder).await?;
+    let (parsed, headers) = send_json::<OpenAIChatResponse>(builder.json(&body)).await?;
     let first_message = parsed.choices.first().map(|c| &c.message);
     let content = first_message
         .and_then(|message| extract_text_value(message.content.as_ref()))
@@ -695,33 +666,17 @@ pub async fn chat_stream(
     cfg: &ProviderConfig,
     req: ChatRequest,
 ) -> Result<ChatStream> {
-    let base = cfg
-        .base_url
-        .clone()
-        .ok_or_else(|| LiteLLMError::Config("base_url required".into()))?;
-    let url = format!("{}/chat/completions", base.trim_end_matches('/'));
-    let key = resolve_api_key(cfg)?;
+    let builder = request(
+        client,
+        cfg,
+        ProviderKind::OpenAICompatible,
+        Method::POST,
+        "chat/completions",
+    )?;
 
     let body = build_chat_body(&req, true)?;
 
-    let mut builder = client.post(url).json(&body);
-    if let Some(key) = key {
-        builder = builder.bearer_auth(key);
-    }
-    for (k, v) in &cfg.extra_headers {
-        builder = builder.header(k, v);
-    }
-
-    let resp = builder.send().await.map_err(LiteLLMError::from)?;
-    let status = resp.status();
-    if !status.is_success() {
-        let text = resp.text().await.map_err(LiteLLMError::from)?;
-        return Err(LiteLLMError::http(format!(
-            "http {}: {}",
-            status.as_u16(),
-            text
-        )));
-    }
+    let resp = open_stream(builder.json(&body)).await?;
 
     Ok(parse_sse_stream(resp.bytes_stream()))
 }
@@ -731,12 +686,13 @@ pub async fn embeddings(
     cfg: &ProviderConfig,
     req: EmbeddingRequest,
 ) -> Result<EmbeddingResponse> {
-    let base = cfg
-        .base_url
-        .clone()
-        .ok_or_else(|| LiteLLMError::Config("base_url required".into()))?;
-    let url = format!("{}/embeddings", base.trim_end_matches('/'));
-    let key = resolve_api_key(cfg)?;
+    let builder = request(
+        client,
+        cfg,
+        ProviderKind::OpenAICompatible,
+        Method::POST,
+        "embeddings",
+    )?;
 
     let mut body = serde_json::json!({
         "model": req.model,
@@ -744,15 +700,7 @@ pub async fn embeddings(
     });
     merge_extra_body(&mut body, req.extra_body.as_ref(), &["model", "input"])?;
 
-    let mut builder = client.post(url).json(&body);
-    if let Some(key) = key {
-        builder = builder.bearer_auth(key);
-    }
-    for (k, v) in &cfg.extra_headers {
-        builder = builder.header(k, v);
-    }
-
-    let (parsed, _headers) = send_json::<OpenAIEmbeddingResponse>(builder).await?;
+    let (parsed, _headers) = send_json::<OpenAIEmbeddingResponse>(builder.json(&body)).await?;
     let vectors = parsed.data.into_iter().map(|d| d.embedding).collect();
 
     Ok(EmbeddingResponse {
@@ -767,12 +715,13 @@ pub async fn image_generation(
     cfg: &ProviderConfig,
     req: ImageRequest,
 ) -> Result<ImageResponse> {
-    let base = cfg
-        .base_url
-        .clone()
-        .ok_or_else(|| LiteLLMError::Config("base_url required".into()))?;
-    let url = format!("{}/images/generations", base.trim_end_matches('/'));
-    let key = resolve_api_key(cfg)?;
+    let builder = request(
+        client,
+        cfg,
+        ProviderKind::OpenAICompatible,
+        Method::POST,
+        "images/generations",
+    )?;
 
     let mut body = serde_json::json!({
         "model": req.model,
@@ -792,15 +741,7 @@ pub async fn image_generation(
     }
     merge_extra_body(&mut body, req.extra_body.as_ref(), &["model", "prompt"])?;
 
-    let mut builder = client.post(url).json(&body);
-    if let Some(key) = key {
-        builder = builder.bearer_auth(key);
-    }
-    for (k, v) in &cfg.extra_headers {
-        builder = builder.header(k, v);
-    }
-
-    let (parsed, _headers) = send_json::<Value>(builder).await?;
+    let (parsed, _headers) = send_json::<Value>(builder.json(&body)).await?;
     let images = parsed
         .get("data")
         .and_then(|v| v.as_array())
@@ -864,12 +805,13 @@ pub async fn video_generation_with_options(
     req: VideoRequest,
     options: VideoGenerationOptions,
 ) -> Result<VideoResponse> {
-    let base = cfg
-        .base_url
-        .clone()
-        .ok_or_else(|| LiteLLMError::Config("base_url required".into()))?;
-    let url = format!("{}/videos", base.trim_end_matches('/'));
-    let key = resolve_api_key(cfg)?;
+    let builder = request(
+        client,
+        cfg,
+        ProviderKind::OpenAICompatible,
+        Method::POST,
+        "videos",
+    )?;
 
     let mut form = Form::new()
         .text("model", req.model)
@@ -881,28 +823,23 @@ pub async fn video_generation_with_options(
         form = form.text("size", size);
     }
 
-    let mut builder = client.post(url).multipart(form);
-    if let Some(ref key) = key {
-        builder = builder.bearer_auth(key.clone());
-    }
-    for (k, v) in &cfg.extra_headers {
-        builder = builder.header(k, v);
-    }
-
-    let (parsed, _headers) = send_json::<Value>(builder).await?;
+    let (parsed, _headers) = send_json::<Value>(builder.multipart(form)).await?;
     let video_id = parsed
         .get("id")
         .and_then(|v| v.as_str())
         .ok_or_else(|| LiteLLMError::Parse("missing video id".into()))?;
 
-    let status_url = format!("{}/videos/{}", base.trim_end_matches('/'), video_id);
+    let status_path = format!("videos/{video_id}");
     let poll_interval = Duration::from_secs(options.poll_interval_secs);
 
     for attempt in 0..options.max_poll_attempts {
-        let mut status_builder = client.get(&status_url);
-        if let Some(ref key) = key {
-            status_builder = status_builder.bearer_auth(key.clone());
-        }
+        let status_builder = request(
+            client,
+            cfg,
+            ProviderKind::OpenAICompatible,
+            Method::GET,
+            &status_path,
+        )?;
         let (status_resp, _headers) = send_json::<Value>(status_builder).await?;
         let status = status_resp
             .get("status")
@@ -911,7 +848,7 @@ pub async fn video_generation_with_options(
 
         match status {
             "completed" => {
-                return fetch_video_content(client, &base, video_id, key.as_deref()).await;
+                return fetch_video_content(client, cfg, video_id).await;
             }
             "failed" => {
                 let msg = status_resp
@@ -937,15 +874,16 @@ pub async fn video_generation_with_options(
 
 async fn fetch_video_content(
     client: &Client,
-    base: &str,
+    cfg: &ProviderConfig,
     video_id: &str,
-    key: Option<&str>,
 ) -> Result<VideoResponse> {
-    let content_url = format!("{}/videos/{}/content", base.trim_end_matches('/'), video_id);
-    let mut content_builder = client.get(&content_url);
-    if let Some(key) = key {
-        content_builder = content_builder.bearer_auth(key);
-    }
+    let content_builder = request(
+        client,
+        cfg,
+        ProviderKind::OpenAICompatible,
+        Method::GET,
+        &format!("videos/{video_id}/content"),
+    )?;
 
     let bytes = content_builder
         .send()

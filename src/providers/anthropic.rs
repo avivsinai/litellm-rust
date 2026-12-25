@@ -1,7 +1,7 @@
-use crate::config::ProviderConfig;
+use crate::config::{ProviderConfig, ProviderKind};
 use crate::error::{LiteLLMError, Result};
 use crate::http::send_json;
-use crate::providers::{merge_extra_body, resolve_api_key};
+use crate::providers::{merge_extra_body, open_stream, request};
 use crate::types::{
     ChatContentPart, ChatContentPartImageUrl, ChatContentPartText, ChatImageUrl, ChatMessage,
     ChatMessageContent, ChatRequest, ChatResponse, Reasoning, Usage,
@@ -9,22 +9,22 @@ use crate::types::{
 use base64::{engine::general_purpose, Engine as _};
 use mime_guess::MimeGuess;
 use reqwest::header::CONTENT_TYPE;
-use reqwest::Client;
+use reqwest::{Client, Method};
 use serde_json::Value;
 
-const DEFAULT_VERSION: &str = "2023-06-01";
+pub(crate) const DEFAULT_VERSION: &str = "2023-06-01";
 /// Used when the caller and the model registry give no limit. Anthropic rejects
 /// a value above the model's limit, so this stays below that of current models.
 const FALLBACK_MAX_TOKENS: u32 = 32_000;
 
 pub async fn chat(client: &Client, cfg: &ProviderConfig, req: ChatRequest) -> Result<ChatResponse> {
-    let base = cfg
-        .base_url
-        .clone()
-        .ok_or_else(|| LiteLLMError::Config("base_url required".into()))?;
-    let url = format!("{}/v1/messages", base.trim_end_matches('/'));
-    let key = resolve_api_key(cfg)?;
-    let key = key.ok_or_else(|| LiteLLMError::MissingApiKey("ANTHROPIC_API_KEY".into()))?;
+    let builder = request(
+        client,
+        cfg,
+        ProviderKind::Anthropic,
+        Method::POST,
+        "v1/messages",
+    )?;
 
     let mut messages = req.messages.clone();
     let system_blocks = extract_system_blocks(client, &mut messages).await?;
@@ -35,16 +35,7 @@ pub async fn chat(client: &Client, cfg: &ProviderConfig, req: ChatRequest) -> Re
 
     let body = build_anthropic_body(&req, anthropic_messages, system_blocks, false)?;
 
-    let mut builder = client
-        .post(url)
-        .header("x-api-key", key)
-        .header("anthropic-version", DEFAULT_VERSION)
-        .json(&body);
-    for (k, v) in &cfg.extra_headers {
-        builder = builder.header(k, v);
-    }
-
-    let (parsed, _headers) = send_json::<Value>(builder).await?;
+    let (parsed, _headers) = send_json::<Value>(builder.json(&body)).await?;
     let (content, reasoning) = extract_text_and_reasoning(&parsed);
     let usage = parse_usage(&parsed);
     let stop_reason = parsed.get("stop_reason").and_then(Value::as_str);
@@ -100,13 +91,13 @@ pub async fn chat_stream(
     cfg: &ProviderConfig,
     req: ChatRequest,
 ) -> Result<crate::stream::ChatStream> {
-    let base = cfg
-        .base_url
-        .clone()
-        .ok_or_else(|| LiteLLMError::Config("base_url required".into()))?;
-    let url = format!("{}/v1/messages", base.trim_end_matches('/'));
-    let key = resolve_api_key(cfg)?;
-    let key = key.ok_or_else(|| LiteLLMError::MissingApiKey("ANTHROPIC_API_KEY".into()))?;
+    let builder = request(
+        client,
+        cfg,
+        ProviderKind::Anthropic,
+        Method::POST,
+        "v1/messages",
+    )?;
 
     let mut messages = req.messages.clone();
     let system_blocks = extract_system_blocks(client, &mut messages).await?;
@@ -117,26 +108,8 @@ pub async fn chat_stream(
 
     let body = build_anthropic_body(&req, anthropic_messages, system_blocks, true)?;
 
-    let mut builder = client
-        .post(url)
-        .header("x-api-key", key)
-        .header("anthropic-version", DEFAULT_VERSION)
-        .header("accept", "text/event-stream")
-        .json(&body);
-    for (k, v) in &cfg.extra_headers {
-        builder = builder.header(k, v);
-    }
-
-    let resp = builder.send().await.map_err(LiteLLMError::from)?;
-    let status = resp.status();
-    if !status.is_success() {
-        let text = resp.text().await.map_err(LiteLLMError::from)?;
-        return Err(LiteLLMError::http(format!(
-            "http {}: {}",
-            status.as_u16(),
-            text
-        )));
-    }
+    let builder = builder.header("accept", "text/event-stream").json(&body);
+    let resp = open_stream(builder).await?;
 
     Ok(crate::stream::parse_anthropic_sse_stream(
         resp.bytes_stream(),
