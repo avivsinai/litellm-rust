@@ -83,7 +83,7 @@ mod tests {
             .with_api_key("value-of-key")
             .with_header("x-auth", "value-of-header");
         let shown = format!("{provider:?}");
-        assert!(!shown.contains("value-of"), "{shown}");
-        assert!(shown.contains("x-auth"), "{shown}");
+        assert!(!shown.contains("value-of"));
+        assert!(shown.contains("x-auth"));
     }
 }
