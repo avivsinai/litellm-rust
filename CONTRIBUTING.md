@@ -69,7 +69,7 @@ Use clear, descriptive commit messages:
 
 ## Releasing
 
-Cut a release from GitHub Actions: **Actions → Release request → Run workflow** on `main` with version `X.Y.Z`. Fill `CHANGELOG.md`'s Unreleased section first. That opens a `chore(release): vX.Y.Z` PR with squash auto-merge; after merge, `release.yml` tags, publishes to crates.io, and creates the GitHub release.
+Cut a release from GitHub Actions: **Actions → Release request → Run workflow** on `main` with version `X.Y.Z`. Fill `CHANGELOG.md`'s Unreleased section first. That opens a `chore(release): vX.Y.Z` PR with squash auto-merge; after merge, `release.yml` runs the tests and `cargo publish --dry-run`, tags, publishes to crates.io, and creates the GitHub release.
 
 You can still prepare a release locally from a clean, up-to-date `main`:
 

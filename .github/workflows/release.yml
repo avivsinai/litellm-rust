@@ -42,10 +42,6 @@ jobs:
             echo "::error::Release identifiers must use vX.Y.Z style tags. Got: ${tag}"
             exit 1
           }
-          if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null 2>&1; then
-            echo "::error::Tag ${tag} already exists."
-            exit 1
-          fi
           echo "tag=${tag}" >> "$GITHUB_OUTPUT"
           echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
           echo "release_sha=${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
@@ -97,9 +93,23 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
+  verify:
+    name: Test and dry-run the publish
+    needs: [prepare]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.release_sha }}
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+      - run: cargo test
+      - run: cargo publish --dry-run
+
   create-tag:
     name: Create release tag
-    needs: [prepare, check-version]
+    needs: [prepare, check-version, verify]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -126,9 +136,16 @@ jobs:
           GH_TOKEN: ${{ steps.release-app.outputs.token || github.token }}
         run: |
           set -euo pipefail
-          gh api "repos/${GITHUB_REPOSITORY}/git/refs" -f ref="refs/tags/${TAG}" -f sha="$RELEASE_SHA" >/dev/null
-          # Later tag-validating steps need the local tag present.
-          git fetch --force --tags origin
+          # A new run of a release that failed later finds its own tag.
+          tagged_sha="$(git rev-parse -q --verify "refs/tags/${TAG}^{commit}" || true)"
+          if [ "$tagged_sha" = "$RELEASE_SHA" ]; then
+            echo "Tag ${TAG} is already on ${RELEASE_SHA}."
+          elif [ -n "$tagged_sha" ]; then
+            echo "::error::Tag ${TAG} is on ${tagged_sha}, not on ${RELEASE_SHA}."
+            exit 1
+          else
+            gh api "repos/${GITHUB_REPOSITORY}/git/refs" -f ref="refs/tags/${TAG}" -f sha="$RELEASE_SHA" >/dev/null
+          fi
 
   publish:
     name: Publish to crates.io

@@ -1,5 +1,6 @@
-//! Regression test for scripts/release.sh: releases from v0.5.2 on dropped the
-//! older CHANGELOG.md sections instead of keeping them.
+//! Regression tests for the release tooling: scripts/release.sh dropped the older
+//! CHANGELOG.md sections from v0.5.2 on, and release.yml failed when it was run
+//! again after it made the tag.
 
 use std::path::Path;
 use std::process::Command;
@@ -9,7 +10,8 @@ const OLDER_SECTIONS: &str =
 
 /// Runs a command in `dir` against the throwaway repository only: GIT_DIR is
 /// pinned, because `dir` is inside this checkout's target directory.
-fn run(dir: &Path, program: &Path, args: &[&str]) {
+/// Returns the output.
+fn run(dir: &Path, program: &Path, args: &[&str]) -> String {
     let output = Command::new(program)
         .args(args)
         .current_dir(dir)
@@ -28,6 +30,7 @@ fn run(dir: &Path, program: &Path, args: &[&str]) {
         program.display(),
         String::from_utf8_lossy(&output.stderr)
     );
+    String::from_utf8(output.stdout).unwrap()
 }
 
 #[test]
@@ -64,4 +67,68 @@ fn release_keeps_older_changelog_sections() {
         changelog.ends_with(&format!("\n### Fixed\n- Third.\n\n{OLDER_SECTIONS}")),
         "older sections must be kept:\n{changelog}"
     );
+}
+
+/// The `run: |` script of a step in the release workflow.
+fn release_step(name: &str) -> String {
+    let workflow = include_str!("../.github/workflows/release.yml");
+    let step = workflow
+        .split("- name: ")
+        .find(|step| step.starts_with(name))
+        .unwrap();
+    let (_, script) = step.split_once("run: |\n").unwrap();
+    script
+        .lines()
+        .take_while(|line| line.is_empty() || line.starts_with("          "))
+        .map(|line| format!("{}\n", line.trim_start_matches("          ")))
+        .collect()
+}
+
+#[test]
+fn release_workflow_accepts_its_own_tag_when_run_again() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("release_workflow");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let git = |args: &[&str]| run(&dir, Path::new("git"), args).trim().to_string();
+    git(&["init", "--quiet"]);
+    git(&["remote", "add", "origin", "."]);
+    let [released, other] = ["released", "other"].map(|message| {
+        git(&["commit", "--quiet", "--allow-empty", "-m", message]);
+        git(&["rev-parse", "HEAD"])
+    });
+
+    let run_step = |name: &str, sha: &str| {
+        // Like GitHub, this `gh api` refuses to create a ref that exists.
+        let gh =
+            r#"gh() { local sha="${6#sha=}"; git update-ref "${4#ref=}" "$sha" "${sha//?/0}"; }"#;
+        Command::new("bash")
+            .args(["-c", &format!("{gh}\n{}", release_step(name))])
+            .current_dir(&dir)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("GIT_DIR", dir.join(".git"))
+            .env("GITHUB_OUTPUT", dir.join("output"))
+            .env("GITHUB_REPOSITORY", "owner/repo")
+            .env("GITHUB_SHA", sha)
+            .env("COMMIT_MESSAGE", "chore(release): v1.2.3 (#1)")
+            .env("TAG", "v1.2.3")
+            .env("RELEASE_SHA", sha)
+            .output()
+            .unwrap()
+    };
+    let create_tag = "Create release tag after validation";
+    for attempt in ["first run", "second run"] {
+        for name in ["Resolve release metadata", create_tag] {
+            let output = run_step(name, &released);
+            assert!(output.status.success(), "{attempt}, {name}: {output:?}");
+        }
+        assert_eq!(git(&["rev-parse", "refs/tags/v1.2.3"]), released);
+    }
+
+    let output = run_step(create_tag, &other);
+    assert!(
+        !output.status.success(),
+        "a tag of another commit: {output:?}"
+    );
+    assert_eq!(git(&["rev-parse", "refs/tags/v1.2.3"]), released);
 }

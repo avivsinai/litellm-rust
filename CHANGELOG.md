@@ -55,6 +55,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Anthropic too, so subtract them there as well.
 - Send `extra_headers` on the status poll and the content download of an OpenAI video job. Only the
   request that created the job had them.
+- The release workflow makes the tag only after the tests and `cargo publish --dry-run` pass, and a
+  new run accepts the tag if it is on the same commit.
 - `scripts/release.sh` keeps the older changelog sections. Releases since 0.5.2 dropped them;
   the sections for 0.1.0 to 0.5.9 are restored.
 
