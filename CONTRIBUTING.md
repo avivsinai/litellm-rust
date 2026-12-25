@@ -60,8 +60,8 @@ Use clear, descriptive commit messages:
 
 ## Adding a New Provider
 
-1. Create `src/providers/your_provider.rs` with `chat()`, `chat_stream()`, etc. following the pattern in `openai_compat.rs` or `anthropic.rs`
-2. Add the variant to `ProviderKind` in `src/config.rs`
+1. Create `src/providers/your_provider.rs` with `chat()`, `chat_stream()`, etc. following the pattern in `openai_compat.rs` or `anthropic.rs`. Start each request with `providers::request()`
+2. Add the variant to `ProviderKind` in `src/config.rs` and its auth to `providers::request()`
 3. Register default config in `router::default_provider_config()` and add `pub mod` in `src/providers/mod.rs`
 4. Add dispatch arms in `src/client.rs` methods
 5. Add WireMock-based tests in `tests/integration_providers.rs`
@@ -69,7 +69,7 @@ Use clear, descriptive commit messages:
 
 ## Releasing
 
-Cut a release from GitHub Actions: **Actions → Release request → Run workflow** on `main` with version `X.Y.Z`. Fill `CHANGELOG.md`'s Unreleased section first. That opens a `chore(release): vX.Y.Z` PR with squash auto-merge; after merge, `release.yml` tags, publishes to crates.io, and creates the GitHub release.
+Cut a release from GitHub Actions: **Actions → Release request → Run workflow** on `main` with version `X.Y.Z`. Fill `CHANGELOG.md`'s Unreleased section first. That opens a `chore(release): vX.Y.Z` PR with squash auto-merge; after merge, `release.yml` runs the tests and `cargo publish --dry-run`, tags, publishes to crates.io, and creates the GitHub release.
 
 You can still prepare a release locally from a clean, up-to-date `main`:
 

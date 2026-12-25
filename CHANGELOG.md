@@ -33,6 +33,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   without data; use `with_client` for other limits.
 - **Breaking:** an Anthropic answer that stops with `model_context_window_exceeded` returns `Truncated`
   instead of `Ok`.
+- **Breaking:** `ModelPricing` has a new public field, `supports_output_config`. Code that builds the
+  struct must set it.
+- `LiteLLM::new()` no longer parses the 6.5 MB model registry, and clients no longer hold a copy. The
+  first use, such as `estimate_cost`, `registry()` or an Anthropic request without a token limit,
+  parses it once for the whole process. The new `Registry::embedded()` returns that shared registry.
 
 ### Fixed
 - Do not send a POST again when the connection drops after it was made: the provider may have run
@@ -48,6 +53,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Responses streams, and reasoning tokens for OpenAI-compatible streams.
 - Correct the `estimate_cost_with_cache` docs: `Usage::prompt_tokens` includes cached tokens for
   Anthropic too, so subtract them there as well.
+- Send `extra_headers` on the status poll and the content download of an OpenAI video job. Only the
+  request that created the job had them.
+- The release workflow makes the tag only after the tests and `cargo publish --dry-run` pass, and a
+  new run accepts the tag if it is on the same commit.
 - `scripts/release.sh` keeps the older changelog sections. Releases since 0.5.2 dropped them;
   the sections for 0.1.0 to 0.5.9 are restored.
 

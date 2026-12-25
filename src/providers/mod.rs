@@ -1,5 +1,6 @@
-use crate::config::ProviderConfig;
+use crate::config::{ProviderConfig, ProviderKind};
 use crate::error::{LiteLLMError, Result};
+use reqwest::{Client, Method, RequestBuilder, Response};
 use serde_json::{Map, Value};
 use std::env;
 
@@ -20,6 +21,65 @@ pub fn resolve_api_key(cfg: &ProviderConfig) -> Result<Option<String>> {
         return Ok(Some(key));
     }
     Err(LiteLLMError::MissingApiKey("<unset>".into()))
+}
+
+/// Starts a request with the auth of `kind` and the configured extra headers.
+/// `path` is relative to the base URL, or an absolute URL that the provider sent.
+///
+/// `kind` is an argument because direct callers of a provider function may leave
+/// `cfg.kind` at its default.
+pub(crate) fn request(
+    client: &Client,
+    cfg: &ProviderConfig,
+    kind: ProviderKind,
+    method: Method,
+    path: &str,
+) -> Result<RequestBuilder> {
+    let base = cfg
+        .base_url
+        .as_deref()
+        .ok_or_else(|| LiteLLMError::Config("base_url required".into()))?;
+    let key = resolve_api_key(cfg)?;
+    let builder = if path.starts_with("http") {
+        client.request(method, path)
+    } else {
+        client.request(method, format!("{}/{path}", base.trim_end_matches('/')))
+    };
+    let mut builder = match (kind, key) {
+        (ProviderKind::OpenAICompatible | ProviderKind::OpenAIResponses, Some(key)) => {
+            builder.bearer_auth(key)
+        }
+        (ProviderKind::OpenAICompatible | ProviderKind::OpenAIResponses, None) => builder,
+        (ProviderKind::Anthropic, Some(key)) => builder
+            .header("x-api-key", key)
+            .header("anthropic-version", anthropic::DEFAULT_VERSION),
+        (ProviderKind::Anthropic, None) => {
+            return Err(LiteLLMError::MissingApiKey("ANTHROPIC_API_KEY".into()))
+        }
+        (ProviderKind::Gemini, Some(key)) => builder.header("x-goog-api-key", key),
+        (ProviderKind::Gemini, None) => {
+            return Err(LiteLLMError::MissingApiKey("GEMINI_API_KEY".into()))
+        }
+    };
+    for (k, v) in &cfg.extra_headers {
+        builder = builder.header(k, v);
+    }
+    Ok(builder)
+}
+
+/// Sends a streaming request once and returns the response if its status is a success.
+pub(crate) async fn open_stream(builder: RequestBuilder) -> Result<Response> {
+    let resp = builder.send().await.map_err(LiteLLMError::from)?;
+    let status = resp.status();
+    if !status.is_success() {
+        let text = resp.text().await.map_err(LiteLLMError::from)?;
+        return Err(LiteLLMError::http(format!(
+            "http {}: {}",
+            status.as_u16(),
+            text
+        )));
+    }
+    Ok(resp)
 }
 
 pub(crate) fn merge_extra_body(

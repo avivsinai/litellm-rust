@@ -3000,6 +3000,49 @@ mod video_generation_tests {
             .starts_with("data:video/mp4;base64,"));
     }
 
+    /// A gateway that needs a custom header needs it on every request of the job.
+    #[tokio::test]
+    async fn video_generation_sends_extra_headers_on_every_request() {
+        let mock_server = MockServer::start().await;
+        for (verb, url_path, response) in [
+            ("POST", "/videos", json!({"id": "vid_123"})),
+            ("GET", "/videos/vid_123", json!({"status": "completed"})),
+            ("GET", "/videos/vid_123/content", json!("video")),
+        ] {
+            Mock::given(method(verb))
+                .and(path(url_path))
+                .respond_with(ResponseTemplate::new(200).set_body_json(response))
+                .mount(&mock_server)
+                .await;
+        }
+        let cfg = ProviderConfig::default()
+            .with_base_url(mock_server.uri())
+            .with_api_key("test-key")
+            .with_header("x-gateway", "team-a");
+        let req = VideoRequest {
+            model: "sora".to_string(),
+            prompt: "A cat".to_string(),
+            seconds: None,
+            size: None,
+        };
+
+        openai_compat::video_generation(&make_client(), &cfg, req)
+            .await
+            .unwrap();
+
+        let requests = mock_server.received_requests().await.unwrap();
+        let sent: Vec<_> = requests
+            .iter()
+            .map(|r| {
+                let header = |name: &str| r.headers.get(name).and_then(|v| v.to_str().ok());
+                (r.url.path(), header("x-gateway"), header("authorization"))
+            })
+            .collect();
+        let expected = ["/videos", "/videos/vid_123", "/videos/vid_123/content"]
+            .map(|url_path| (url_path, Some("team-a"), Some("Bearer test-key")));
+        assert_eq!(sent, expected, "path, extra header and auth per request");
+    }
+
     /// An HTTP error body is not video content.
     #[tokio::test]
     async fn video_generation_rejects_content_download_http_error() {
@@ -3374,6 +3417,17 @@ mod client_default_tests {
                 .with_base_url(base_url)
                 .with_api_key("test-key"),
         )
+    }
+
+    /// The embedded registry is 6.5 MB of JSON: every client used to parse and hold
+    /// its own copy.
+    #[test]
+    fn clients_share_one_embedded_registry() {
+        let (a, b) = (LiteLLM::new().unwrap(), LiteLLM::new().unwrap());
+        assert!(
+            std::ptr::eq(a.registry(), b.registry()),
+            "two clients must share one embedded registry"
+        );
     }
 
     async fn advance_clock(secs: u64) {

@@ -1,7 +1,7 @@
-use crate::config::ProviderConfig;
+use crate::config::{ProviderConfig, ProviderKind};
 use crate::error::{LiteLLMError, Result};
 use crate::http::send_json;
-use crate::providers::{merge_extra_body, resolve_api_key};
+use crate::providers::{merge_extra_body, open_stream, request};
 use crate::stream::{parse_gemini_sse_stream, ChatStream};
 use crate::types::{
     ChatContentPart, ChatContentPartFile, ChatContentPartImageUrl, ChatContentPartInputAudio,
@@ -12,7 +12,7 @@ use crate::types::{
 use base64::{engine::general_purpose, Engine as _};
 use mime_guess::MimeGuess;
 use reqwest::header::CONTENT_TYPE;
-use reqwest::Client;
+use reqwest::{Client, Method};
 use serde_json::{Map, Value};
 use std::env;
 use tokio::time::{sleep, Duration};
@@ -23,26 +23,12 @@ pub const DEFAULT_VIDEO_MAX_POLL_ATTEMPTS: u32 = 240;
 pub const DEFAULT_VIDEO_POLL_INTERVAL_SECS: u64 = 5;
 
 pub async fn chat(client: &Client, cfg: &ProviderConfig, req: ChatRequest) -> Result<ChatResponse> {
-    let base = cfg
-        .base_url
-        .clone()
-        .ok_or_else(|| LiteLLMError::Config("base_url required".into()))?;
-    let key = resolve_api_key(cfg)?
-        .ok_or_else(|| LiteLLMError::MissingApiKey("GEMINI_API_KEY".into()))?;
     let model = req.model.trim_start_matches("models/").to_string();
-    let url = format!(
-        "{}/models/{}:generateContent",
-        base.trim_end_matches('/'),
-        model
-    );
+    let path = format!("models/{model}:generateContent");
+    let builder = request(client, cfg, ProviderKind::Gemini, Method::POST, &path)?;
     let body = build_chat_body(client, req, &model).await?;
 
-    let mut builder = client.post(url).header("x-goog-api-key", key).json(&body);
-    for (k, v) in &cfg.extra_headers {
-        builder = builder.header(k, v);
-    }
-
-    let (resp, _headers) = send_json::<Value>(builder).await?;
+    let (resp, _headers) = send_json::<Value>(builder.json(&body)).await?;
     let (content, reasoning) = split_text_and_reasoning(&resp);
     let usage = parse_usage(&resp);
     let debug = env::var("LITELLM_GEMINI_DEBUG").ok().as_deref() == Some("1")
@@ -72,40 +58,16 @@ pub async fn chat_stream(
     cfg: &ProviderConfig,
     req: ChatRequest,
 ) -> Result<ChatStream> {
-    let base = cfg
-        .base_url
-        .clone()
-        .ok_or_else(|| LiteLLMError::Config("base_url required".into()))?;
-    let key = resolve_api_key(cfg)?
-        .ok_or_else(|| LiteLLMError::MissingApiKey("GEMINI_API_KEY".into()))?;
     let model = req.model.trim_start_matches("models/").to_string();
-    let url = format!(
-        "{}/models/{}:streamGenerateContent",
-        base.trim_end_matches('/'),
-        model
-    );
+    let path = format!("models/{model}:streamGenerateContent");
+    let builder = request(client, cfg, ProviderKind::Gemini, Method::POST, &path)?;
     let body = build_chat_body(client, req, &model).await?;
 
-    let mut builder = client
-        .post(url)
+    let builder = builder
         .query(&[("alt", "sse")])
-        .header("x-goog-api-key", key)
         .header("accept", "text/event-stream")
         .json(&body);
-    for (k, v) in &cfg.extra_headers {
-        builder = builder.header(k, v);
-    }
-
-    let resp = builder.send().await.map_err(LiteLLMError::from)?;
-    let status = resp.status();
-    if !status.is_success() {
-        let text = resp.text().await.map_err(LiteLLMError::from)?;
-        return Err(LiteLLMError::http(format!(
-            "http {}: {}",
-            status.as_u16(),
-            text
-        )));
-    }
+    let resp = open_stream(builder).await?;
 
     Ok(parse_gemini_sse_stream(resp.bytes_stream()))
 }
@@ -488,12 +450,6 @@ pub async fn embeddings(
     cfg: &ProviderConfig,
     req: EmbeddingRequest,
 ) -> Result<EmbeddingResponse> {
-    let base = cfg
-        .base_url
-        .clone()
-        .ok_or_else(|| LiteLLMError::Config("base_url required".into()))?;
-    let key = resolve_api_key(cfg)?
-        .ok_or_else(|| LiteLLMError::MissingApiKey("GEMINI_API_KEY".into()))?;
     let model = req.model.trim_start_matches("models/").to_string();
     let inputs = embedding_inputs(&req.input)?;
     if inputs.is_empty() {
@@ -528,14 +484,9 @@ pub async fn embeddings(
             serde_json::json!({ "requests": requests }),
         )
     };
-    let url = format!("{}/models/{}:{}", base.trim_end_matches('/'), model, method);
-
-    let mut builder = client.post(url).header("x-goog-api-key", key).json(&body);
-    for (k, v) in &cfg.extra_headers {
-        builder = builder.header(k, v);
-    }
-
-    let (resp, _headers) = send_json::<Value>(builder).await?;
+    let path = format!("models/{model}:{method}");
+    let builder = request(client, cfg, ProviderKind::Gemini, Method::POST, &path)?;
+    let (resp, _headers) = send_json::<Value>(builder.json(&body)).await?;
     let vectors = if single {
         vec![embedding_values(resp.get("embedding"))?]
     } else {
@@ -673,19 +624,10 @@ pub async fn video_generation_with_options(
     req: VideoRequest,
     options: VideoGenerationOptions,
 ) -> Result<VideoResponse> {
-    let base = cfg
-        .base_url
-        .clone()
-        .ok_or_else(|| LiteLLMError::Config("base_url required".into()))?;
-    let key = resolve_api_key(cfg)?
-        .ok_or_else(|| LiteLLMError::MissingApiKey("GEMINI_API_KEY".into()))?;
     let model = req.model.trim_start_matches("models/");
 
-    let url = format!(
-        "{}/models/{}:predictLongRunning",
-        base.trim_end_matches('/'),
-        model
-    );
+    let path = format!("models/{model}:predictLongRunning");
+    let builder = request(client, cfg, ProviderKind::Gemini, Method::POST, &path)?;
 
     let mut parameters = serde_json::Map::new();
     if let Some(seconds) = req.seconds {
@@ -700,30 +642,16 @@ pub async fn video_generation_with_options(
         "parameters": Value::Object(parameters),
     });
 
-    let mut builder = client.post(url).header("x-goog-api-key", &key).json(&body);
-    for (k, v) in &cfg.extra_headers {
-        builder = builder.header(k, v);
-    }
-
-    let (resp, _headers) = send_json::<Value>(builder).await?;
+    let (resp, _headers) = send_json::<Value>(builder.json(&body)).await?;
     let op_name = resp
         .get("name")
         .and_then(|v| v.as_str())
         .ok_or_else(|| LiteLLMError::Parse("missing operation name".into()))?;
 
-    let op_url = if op_name.starts_with("http") {
-        op_name.to_string()
-    } else {
-        format!("{}/{}", base.trim_end_matches('/'), op_name)
-    };
-
     let poll_interval = Duration::from_secs(options.poll_interval_secs);
 
     for attempt in 0..options.max_poll_attempts {
-        let mut poll = client.get(&op_url).header("x-goog-api-key", &key);
-        for (k, v) in &cfg.extra_headers {
-            poll = poll.header(k, v);
-        }
+        let poll = request(client, cfg, ProviderKind::Gemini, Method::GET, op_name)?;
         let (op_resp, _headers) = send_json::<Value>(poll).await?;
 
         if op_resp.get("done").and_then(|v| v.as_bool()) == Some(true) {
@@ -757,22 +685,13 @@ pub async fn image_generation(
     cfg: &ProviderConfig,
     req: ImageRequest,
 ) -> Result<ImageResponse> {
-    let base = cfg
-        .base_url
-        .clone()
-        .ok_or_else(|| LiteLLMError::Config("base_url required".into()))?;
-    let key = resolve_api_key(cfg)?
-        .ok_or_else(|| LiteLLMError::MissingApiKey("GEMINI_API_KEY".into()))?;
     let model = req.model.trim_start_matches("models/");
     let n = req.n.unwrap_or(1);
 
     if model.contains("gemini") {
         // Path A: Gemini native image generation via generateContent
-        let url = format!(
-            "{}/models/{}:generateContent",
-            base.trim_end_matches('/'),
-            model
-        );
+        let path = format!("models/{model}:generateContent");
+        let builder = request(client, cfg, ProviderKind::Gemini, Method::POST, &path)?;
 
         let mut body = serde_json::json!({
             "contents": [{ "parts": [{ "text": req.prompt }] }],
@@ -784,12 +703,7 @@ pub async fn image_generation(
             &["contents", "generationConfig"],
         )?;
 
-        let mut builder = client.post(url).header("x-goog-api-key", &key).json(&body);
-        for (k, v) in &cfg.extra_headers {
-            builder = builder.header(k, v);
-        }
-
-        let (resp, _headers) = send_json::<Value>(builder).await?;
+        let (resp, _headers) = send_json::<Value>(builder.json(&body)).await?;
         let usage = parse_usage(&resp);
         let images = extract_images_from_candidates(&resp);
 
@@ -800,7 +714,8 @@ pub async fn image_generation(
         })
     } else {
         // Path B: Imagen models via predict endpoint
-        let url = format!("{}/models/{}:predict", base.trim_end_matches('/'), model);
+        let path = format!("models/{model}:predict");
+        let builder = request(client, cfg, ProviderKind::Gemini, Method::POST, &path)?;
 
         let mut body = serde_json::json!({
             "instances": [{ "prompt": req.prompt }],
@@ -812,12 +727,7 @@ pub async fn image_generation(
             &["instances", "parameters"],
         )?;
 
-        let mut builder = client.post(url).header("x-goog-api-key", &key).json(&body);
-        for (k, v) in &cfg.extra_headers {
-            builder = builder.header(k, v);
-        }
-
-        let (resp, _headers) = send_json::<Value>(builder).await?;
+        let (resp, _headers) = send_json::<Value>(builder.json(&body)).await?;
         let images = extract_images_from_predictions(&resp);
 
         Ok(ImageResponse {
@@ -833,19 +743,10 @@ pub async fn image_editing(
     cfg: &ProviderConfig,
     req: ImageEditRequest,
 ) -> Result<ImageResponse> {
-    let base = cfg
-        .base_url
-        .clone()
-        .ok_or_else(|| LiteLLMError::Config("base_url required".into()))?;
-    let key = resolve_api_key(cfg)?
-        .ok_or_else(|| LiteLLMError::MissingApiKey("GEMINI_API_KEY".into()))?;
     let model = req.model.trim_start_matches("models/");
 
-    let url = format!(
-        "{}/models/{}:generateContent",
-        base.trim_end_matches('/'),
-        model
-    );
+    let path = format!("models/{model}:generateContent");
+    let builder = request(client, cfg, ProviderKind::Gemini, Method::POST, &path)?;
 
     let mut parts = Vec::with_capacity(req.images.len() + 1);
     parts.push(serde_json::json!({ "text": req.prompt }));
@@ -860,12 +761,7 @@ pub async fn image_editing(
         }
     });
 
-    let mut builder = client.post(url).header("x-goog-api-key", &key).json(&body);
-    for (k, v) in &cfg.extra_headers {
-        builder = builder.header(k, v);
-    }
-
-    let (resp, _headers) = send_json::<Value>(builder).await?;
+    let (resp, _headers) = send_json::<Value>(builder.json(&body)).await?;
     let usage = parse_usage(&resp);
     let images = extract_images_from_candidates(&resp);
 
