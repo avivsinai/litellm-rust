@@ -20,7 +20,6 @@ const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(600);
 pub struct LiteLLM {
     config: Config,
     client: Client,
-    registry: Registry,
 }
 
 impl LiteLLM {
@@ -28,7 +27,6 @@ impl LiteLLM {
     /// without data, and has no limit on the total time of a call or stream. Use
     /// [`with_client`](Self::with_client) for other limits.
     pub fn new() -> Result<Self> {
-        let registry = Registry::load_embedded()?;
         Ok(Self {
             config: Config::default(),
             client: Client::builder()
@@ -36,7 +34,6 @@ impl LiteLLM {
                 .read_timeout(DEFAULT_READ_TIMEOUT)
                 .build()
                 .map_err(LiteLLMError::from)?,
-            registry,
         })
     }
 
@@ -55,8 +52,9 @@ impl LiteLLM {
         self
     }
 
+    /// The embedded model registry, shared by all clients. See [`Registry::embedded`].
     pub fn registry(&self) -> &Registry {
-        &self.registry
+        Registry::embedded()
     }
 
     pub async fn completion(&self, mut req: ChatRequest) -> Result<ChatResponse> {
@@ -88,8 +86,7 @@ impl LiteLLM {
         if resolved.config.kind == ProviderKind::Anthropic
             && req.max_tokens.or(req.max_completion_tokens).is_none()
         {
-            req.max_tokens = self
-                .registry
+            req.max_tokens = Registry::embedded()
                 .get(&req.model)
                 .and_then(|model| model.max_output_tokens);
         }
@@ -169,8 +166,7 @@ impl LiteLLM {
 
     /// Accepts `model` as `"model"` or `"provider/model"`.
     pub fn estimate_cost(&self, model: &str, input_tokens: u32, output_tokens: u32) -> Option<f64> {
-        self.registry
-            .estimate_cost(model, input_tokens, output_tokens)
+        Registry::embedded().estimate_cost(model, input_tokens, output_tokens)
     }
 
     /// See [`Registry::estimate_cost_with_cache`] for the token-accounting
@@ -185,7 +181,7 @@ impl LiteLLM {
         cache_read_tokens: u32,
         cache_creation_tokens: u32,
     ) -> Option<f64> {
-        self.registry.estimate_cost_with_cache(
+        Registry::embedded().estimate_cost_with_cache(
             model,
             input_tokens,
             output_tokens,

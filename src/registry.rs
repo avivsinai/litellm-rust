@@ -1,5 +1,5 @@
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use crate::error::{LiteLLMError, Result};
@@ -30,6 +30,8 @@ pub struct ModelPricing {
     pub supports_prompt_caching: Option<bool>,
     pub supports_response_schema: Option<bool>,
     pub supports_parallel_function_calling: Option<bool>,
+    /// Anthropic structured output through `output_config`.
+    pub supports_output_config: Option<bool>,
     pub supported_endpoints: Option<Vec<String>>,
     pub supported_modalities: Option<Vec<String>>,
 }
@@ -40,6 +42,15 @@ pub struct Registry {
 }
 
 impl Registry {
+    /// The embedded registry, parsed on the first call and shared by the whole
+    /// process.
+    pub fn embedded() -> &'static Self {
+        static EMBEDDED: OnceLock<Registry> = OnceLock::new();
+        EMBEDDED.get_or_init(|| Self::load_embedded().expect("embedded model registry is valid"))
+    }
+
+    /// Parses a new copy of the embedded registry. Use [`embedded`](Self::embedded)
+    /// unless you need to change it.
     pub fn load_embedded() -> Result<Self> {
         Self::from_json_str(include_str!("../data/model_prices_and_context_window.json"))
     }
@@ -125,6 +136,7 @@ impl Registry {
                         supports_parallel_function_calling: bool_field(
                             "supports_parallel_function_calling",
                         ),
+                        supports_output_config: bool_field("supports_output_config"),
                         supported_endpoints: string_list_field("supported_endpoints"),
                         supported_modalities: string_list_field("supported_modalities"),
                     },
@@ -214,37 +226,19 @@ impl Registry {
     }
 }
 
+/// Ignores case, `.` against `-`, and one trailing `-YYYYMMDD` in `model`.
 pub(crate) fn embedded_model_supports_output_config(model: &str) -> bool {
-    static SUPPORTED_MODELS: OnceLock<HashSet<String>> = OnceLock::new();
-
-    let supported = SUPPORTED_MODELS.get_or_init(|| {
-        let raw = include_str!("../data/model_prices_and_context_window.json");
-        let Ok(Value::Object(models)) = serde_json::from_str::<Value>(raw) else {
-            return HashSet::new();
-        };
-        models
-            .into_iter()
-            .filter_map(|(name, metadata)| {
-                metadata
-                    .get("supports_output_config")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false)
-                    .then(|| name.to_ascii_lowercase().replace('.', "-"))
-            })
-            .collect()
+    let normalize = |name: &str| name.to_ascii_lowercase().replace('.', "-");
+    let model = normalize(model);
+    let undated = model.rsplit_once('-').and_then(|(base, suffix)| {
+        (suffix.len() == 8 && suffix.bytes().all(|byte| byte.is_ascii_digit())).then_some(base)
     });
-
-    let normalized = model.to_ascii_lowercase().replace('.', "-");
-    if supported.contains(&normalized) {
-        return true;
-    }
-
-    let Some((base, suffix)) = normalized.rsplit_once('-') else {
-        return false;
-    };
-    suffix.len() == 8
-        && suffix.bytes().all(|byte| byte.is_ascii_digit())
-        && supported.contains(base)
+    Registry::embedded()
+        .models
+        .iter()
+        .filter(|(_, pricing)| pricing.supports_output_config == Some(true))
+        .map(|(name, _)| normalize(name))
+        .any(|name| name == model || Some(name.as_str()) == undated)
 }
 
 #[cfg(test)]

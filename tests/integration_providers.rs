@@ -3419,6 +3419,17 @@ mod client_default_tests {
         let (chunk, ()) = tokio::join!(stream.next(), advance_clock(601));
         assert!(
             matches!(&chunk, Some(Err(_))),
+    /// The embedded registry is 6.5 MB of JSON: every client used to parse and hold
+    /// its own copy.
+    #[test]
+    fn clients_share_one_embedded_registry() {
+        let (a, b) = (LiteLLM::new().unwrap(), LiteLLM::new().unwrap());
+        assert!(
+            std::ptr::eq(a.registry(), b.registry()),
+            "two clients must share one embedded registry"
+        );
+    }
+
             "a silent server must time out, got {chunk:?}"
         );
     }
