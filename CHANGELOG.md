@@ -47,6 +47,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (30 s by default), return the error at once, with the `retry-after` value in the message. A GET,
   such as a video status poll, waits the maximum backoff instead.
 - Retry HTTP 529 (Anthropic overloaded).
+- The `Debug` output of `ProviderConfig` and `Config` no longer shows the API key or header values.
 - `estimate_cost` and `estimate_cost_with_cache` accept `provider/model`, the form that `completion`
   needs. `openai/gpt-4o` and `anthropic/claude-sonnet-4-5` used to return `None`.
 - Report cached prompt tokens in `cache_read_input_tokens` for Gemini and for OpenAI-compatible and

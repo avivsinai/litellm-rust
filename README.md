@@ -37,7 +37,7 @@ Minimal Rust SDK port of [LiteLLM](https://github.com/BerriAI/litellm) (library 
 
 ## Installation
 
-Prefer [crates.io](https://crates.io/crates/litellm-rust). The published crate is **litellm-rust** `0.5.1`.
+Prefer [crates.io](https://crates.io/crates/litellm-rust).
 
 ```bash
 cargo add litellm-rust
@@ -47,7 +47,7 @@ Or add it to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-litellm-rust = "0.5.1"
+litellm-rust = "0.6"
 ```
 
 This is a library crate (no CLI). There is no `cargo install` binary.
